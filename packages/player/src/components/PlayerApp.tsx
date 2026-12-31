@@ -11,10 +11,11 @@ import {
   TimelineEvent,
   WorldPack,
 } from '@airp/schema';
-import { DEFAULT_LLM_CONFIG, GameRuntimeEngine, RuntimeSnapshot } from '@airp/engine';
+import { ArcShiftNotice, DEFAULT_LLM_CONFIG, GameRuntimeEngine, RuntimeSnapshot } from '@airp/engine';
 import {
   Backpack,
   BookOpen,
+  Compass,
   Eye,
   FastForward,
   History,
@@ -79,15 +80,18 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
   const [modal, setModal] = useState<ActiveModal>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [backstageHint, setBackstageHint] = useState<string | null>(null);
+  const [arcShiftBanner, setArcShiftBanner] = useState<ArcShiftNotice | null>(null);
+  const [guideCollapsed, setGuideCollapsed] = useState(false);
   const [omniscientUnlocked, setOmniscientUnlocked] = useState<boolean>(Boolean(embeddedInStudio));
   const [llmConfig, setLlmConfig] = useState<LLMConfig>(DEFAULT_LLM_CONFIG);
   const [saves, setSaves] = useState<SaveSlotRecord[]>([]);
-  const [showIntro, setShowIntro] = useState(!embeddedInStudio && Boolean(publishConfig?.introText));
+  const [showIntro, setShowIntro] = useState(Boolean(publishConfig?.introText));
   const [isTouchDevice, setIsTouchDevice] = useState(false);
 
   const isOnline = useOnlineStatus();
   const toastTimer = useRef<number | null>(null);
   const hintTimer = useRef<number | null>(null);
+  const arcTimer = useRef<number | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -101,6 +105,12 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
     hintTimer.current = window.setTimeout(() => setBackstageHint(null), 4600);
   };
 
+  const showArcShift = (info: ArcShiftNotice) => {
+    setArcShiftBanner(info);
+    if (arcTimer.current) window.clearTimeout(arcTimer.current);
+    arcTimer.current = window.setTimeout(() => setArcShiftBanner(null), 6500);
+  };
+
   useEffect(() => {
     const coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
     setIsTouchDevice(coarse);
@@ -112,6 +122,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
       onSnapshot: (snap) => setSnapshot(snap),
       onToast: (msg) => showToast(msg),
       onBackstageHint: (entry) => showBackstageHint(entry.title),
+      onArcShift: (info) => showArcShift(info),
       onEndingReached: (ending) => {
         if (ending.unlockOmniscient) setOmniscientUnlocked(true);
         setModal({ kind: 'ending', ending });
@@ -207,6 +218,13 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
   const handleCloseTheater = (delta: DeltaSettlement | null, resolvedEventId?: string) => {
     if (delta && engineRef.current) {
       engineRef.current.applyDeltaSettlement(delta, resolvedEventId);
+      const relNotes = Object.entries(delta.relationDeltas || {}).map(([npcId, v]) => {
+        const name = worldPack.characters.find((c) => c.id === npcId)?.name || npcId;
+        return `${name} ${v >= 0 ? `+${v}` : v}`;
+      });
+      showToast(
+        relNotes.length > 0 ? `已结算：${relNotes.join(' / ')}` : `已结算：${delta.summary.slice(0, 28)}`
+      );
     }
     setModal(null);
   };
@@ -386,6 +404,51 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
         </div>
       )}
 
+      {/* Collapsible Objective Guide (First-Chapter & Ongoing Guidance) */}
+      {snapshot?.activeObjective && modal === null && !showIntro && (
+        <div className="pointer-events-auto absolute top-16 left-3 z-20 max-w-xs rounded-lg border border-sky-500/35 bg-slate-950/88 text-xs shadow-lg backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => setGuideCollapsed((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sky-300 hover:text-sky-200"
+          >
+            <span className="flex items-center gap-1.5 font-semibold whitespace-nowrap">
+              <Compass className="h-3.5 w-3.5 shrink-0" />
+              当前指引：{snapshot.activeObjective.title}
+            </span>
+          </button>
+          {!guideCollapsed && (
+            <p className="border-t border-slate-800/80 px-3 py-2 text-[11px] leading-relaxed text-slate-300">
+              {snapshot.activeObjective.hint}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Non-blocking 6s Auto-dismiss Character Arc Shift Card */}
+      {arcShiftBanner && (
+        <div className="pointer-events-auto absolute top-20 right-4 z-40 w-80 rounded-xl border border-amber-400/50 bg-slate-900/95 p-4 text-xs shadow-2xl backdrop-blur-md">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="font-semibold text-amber-300">
+                人物蜕变 · {arcShiftBanner.npcName}
+              </div>
+              <div className="mt-0.5 text-[11px] text-amber-100/90">
+                {arcShiftBanner.fromLabel} → {arcShiftBanner.toLabel}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setArcShiftBanner(null)}
+              className="text-slate-400 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p className="mt-2 leading-relaxed text-slate-200">{arcShiftBanner.transitionText}</p>
+        </div>
+      )}
+
       {/* Toast Feedback */}
       {toast && (
         <div className="pointer-events-none absolute bottom-28 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900/95 px-4 py-2 text-xs font-medium text-slate-100 shadow-xl">
@@ -490,7 +553,9 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             )}
             <p className="text-xs text-amber-400">{worldPack.genreTag} · v{publishConfig.version}</p>
             <h1 className="mt-1.5 text-2xl font-bold text-white">{publishConfig.gameTitle}</h1>
-            <p className="mt-3 text-sm leading-relaxed text-slate-300">{publishConfig.introText || worldPack.tagline}</p>
+            <p className="mt-3 whitespace-pre-line text-left text-sm leading-relaxed text-slate-300">
+              {publishConfig.introText || worldPack.tagline}
+            </p>
             <div className="mt-6 flex flex-col gap-2">
               <button
                 type="button"
@@ -664,6 +729,9 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             engineRef.current?.giftItemToNpc(npcId, itemId) || { ok: false, reaction: '', delta: 0 }
           }
           onLieBroken={(npcId, lieId, flag) => engineRef.current?.recordLieBroken(npcId, lieId, flag)}
+          onPrivateChatStarted={(targetId, bystanders) =>
+            engineRef.current?.recordPrivateChatSuspicion(targetId, bystanders)
+          }
           onComplete={handleCloseTheater}
         />
       )}

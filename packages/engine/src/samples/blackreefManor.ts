@@ -476,8 +476,8 @@ export const BLACKREEF_WORLD: WorldPack = {
     lateOrCurfewHour: 22,
     forceRolloverHour: 24,
     lateOrCurfewLabel: '潮钟宵禁',
-    realMinutesPerGameHour: 10,
-    clockMode: 'slot',
+    realMinutesPerGameHour: 6,
+    clockMode: 'realtime',
     timeSlots: [
       { id: 'morning', label: '清晨', hour: 8 },
       { id: 'afternoon', label: '午后', hour: 13 },
@@ -591,6 +591,56 @@ export const BLACKREEF_WORLD: WorldPack = {
     '黑礁岛位于康沃尔外海，暴风雨季一旦断航，三天内无人能离开。',
     '庄园内共受邀六人，匿名主人 U. N. 诺曼先生始终未曾露面。',
     '三年前「白鸥号」客轮沉没，因关键证词与记录造假，真相至今未明。',
+  ],
+  objectives: [
+    {
+      id: 'obj_gramophone',
+      title: '调查大厅左上角「黑胶留声机」',
+      hint: '发光星点处按 E 互动，聆听诺曼先生留下的神秘审判录音。',
+      doneWhen: { flag: 'gramophone_played' },
+    },
+    {
+      id: 'obj_corridor',
+      title: '上二楼客房长廊查探房门',
+      hint: '从大厅正上方红地毯走入二楼：左门听艾米莉证词，右门拦下斯特林的毒酒。',
+      doneWhen: { all: [{ flag: 'emily_testimony_got' }, { flag: 'sterling_saved' }] },
+    },
+    {
+      id: 'obj_med_drawer',
+      title: '前往右侧「书房与药剂室」搜证',
+      hint: '调查右上角安眠药抽屉、上方药剂台与中下方配电闸箱，集齐 3 件关键物证。',
+      doneWhen: { all: [{ flag: 'med_log_found' }, { flag: 'fuse_clue_found' }, { flag: 'antidote_found' }] },
+    },
+    {
+      id: 'obj_clara_ally',
+      title: '争取克拉拉·霍尔特的信任',
+      hint: '在大厅找到戴围巾的克拉拉，按 E 对话并「赠礼」热伯爵茶（再结束对话结算）。',
+      doneWhen: { flag: 'clara_ally' },
+    },
+    {
+      id: 'obj_expose_vance',
+      title: '向亚瑟·维恩医生出示双重致命证物',
+      hint: '与维恩医生交谈 → 点击顶部「出示证物」→ 依次拍出【缺失登记页】与【双针头空瓶】！',
+      doneWhen: { flag: 'trial_resolved' },
+    },
+  ],
+  storyDossier: [
+    {
+      title: '一、三年前「白鸥号」沉船伪证案真相',
+      body: '三年前深秋，客轮「白鸥号」在康沃尔外海触礁沉没。事故本可减少大半伤亡，却因五人的自私与共谋被彻底掩盖：前财务董事理查德·斯特林为省保费压下救生艇不足的报告；老管家巴纳比·莫斯收了封口费仍放行超载船只；女大副克拉拉·霍尔特在救生艇上砍断了落水乘客的缆绳；家庭女教师艾米莉·沃德为换取推荐信作伪证甩锅船长；而退休法医亚瑟·维恩在验尸报告上签字造假，换取诊所债务清零。',
+    },
+    {
+      title: '二、亚瑟·维恩医生的复仇动机',
+      body: '报告签字数周后，维恩医生才惊恐地得知：当年在遇难者名单中隐姓埋名、随姑母乘船的小女孩 L. Vance，竟是他失散多年的亲生女儿。他在灯塔暗格中一直珍藏着那枚铜质海鸥胸针。三年后，他伪装成匿名庄园主 U. N. 诺曼先生发出请柬，借暴风雨断航之机启动了这场“无人逃脱”的私人审判。',
+    },
+    {
+      title: '三、三日作案与“假死”诡计全还原',
+      body: '• 第 1 日傍晚：维恩预先摆好黑胶留声机，当众宣读五人罪行以制造恐慌，并利用大嘴巴管家巴纳比·莫斯散播谣言孤立调查者。\n• 第 1 日深夜：他计划在斯特林的睡前雪莉酒中掺入过量镇静剂（缺失的安眠药登记页正是铁证）。若你提前上二楼打翻酒杯，便可救下斯特林。\n• 第 2 日深夜：他拉断书房配电闸制造停电（卡扣上勾住了他沾蓝墨水的医用棉片，艾米莉透过门缝看见了袖口特征），随后在暗窗外用双针头与缓释拮抗剂伪装出十余分钟的“脉搏微弱假死”，借机摆脱所有人的怀疑。',
+    },
+    {
+      title: '四、你的选择如何改写结局',
+      body: '• 若你搜集齐【缺失登记页】与【双针头空瓶】当庭击穿双重谎言，且用热茶与配电闸线索打动了心怀愧疚的克拉拉，她将完成从“冷硬自保”到“赎罪同盟”的蜕变并协助你制伏真凶（真结局《潮落天明》）。\n• 若未获得克拉拉信任而独自揭穿，将进入代价惨重的《残钟余生》；若被谣言反噬或错过终局质证，则会落入《替罪羊》或《无人生还》。随时可打开「年表」点击里程碑快照回溯改命！',
+    },
   ],
   evidences: [
     {
@@ -1042,8 +1092,11 @@ export const BLACKREEF_WORLD: WorldPack = {
 export const BLACKREEF_PUBLISH_CONFIG: PublishConfig = {
   gameTitle: '黑礁庄园：七声潮钟',
   shortName: '黑礁庄园',
-  version: '1.0.0',
-  introText: '1930 年代康沃尔外海孤岛。五位各怀罪孽的宾客、一台宣读罪状的留声机、一场不断扭曲发酵的流言风暴——用证物揭穿假死真凶，或通过快照回溯改写众人的命运。',
+  version: '1.1.0',
+  introText:
+    '【前情】你持一封匿名邀请函登上暴风雨封锁的黑礁岛，却发现庄园主 U. N. 诺曼从未露面。\n\n' +
+    '【目标】在三天内调查发光星点处的可疑线索、争取同伴信任，并在终局前用「出示证物」揭穿伪装在宾客中的真凶。\n\n' +
+    '【操作】WASD/方向键移动 · E 互动/推门 · 顶部可加速或「下一时段」跳时 · 「窥镜」查看偏见记忆与暗流。',
   lockChronicleToPlayerView: true,
   themeColor: '#1c1816',
   enableTouchControlsAuto: true,

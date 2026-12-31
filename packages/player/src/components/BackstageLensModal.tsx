@@ -159,10 +159,22 @@ export const BackstageLensModal: React.FC<BackstageLensModalProps> = ({
 
           {/* Omniscient Secrets & Arc Status */}
           {mode === 'omniscient' && (
-            <div className="space-y-3 border-t border-slate-800 pt-4">
+            <div className="space-y-4 border-t border-slate-800 pt-4">
+              {world.storyDossier && world.storyDossier.length > 0 && (
+                <div className="space-y-2.5 rounded-lg border border-amber-500/30 bg-amber-950/20 p-4">
+                  <div className="text-xs font-semibold text-amber-300">命运之书 · 完整故事与案情复盘</div>
+                  {world.storyDossier.map((sec, i) => (
+                    <div key={i} className="space-y-1">
+                      <div className="text-xs font-semibold text-white">{sec.title}</div>
+                      <p className="whitespace-pre-line text-[11px] leading-relaxed text-slate-200">{sec.body}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-300">
                 <MessageSquareWarning className="h-3.5 w-3.5" />
-                命运之书 · 全员真相反演
+                全员秘密与当前状态
               </div>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs">
                 {world.characters.map((c) => {

@@ -36,6 +36,7 @@ export interface RenderFrameState {
   activeParticleRecipe?: ParticleRecipe;
   ambientTint?: string;
   dt: number;
+  usedHotspotIds?: string[];
   debugOverlay?: StudioDebugOverlayOptions;
 }
 
@@ -183,6 +184,30 @@ export class CanvasRenderer {
       ctx.globalAlpha = 0.22 + 0.1 * Math.sin(performance.now() * 0.004);
       ctx.fillRect(wx + 4, wy + 4, w.width * displayTile - 8, w.height * displayTile - 8);
       ctx.globalAlpha = 1;
+    }
+
+    // 3b. Subtle glowing glint on unexplored interactive hotspots (guides player naturally)
+    if (!state.debugOverlay) {
+      const usedSet = new Set(state.usedHotspotIds || []);
+      const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.005);
+      for (const h of state.map.hotspots) {
+        if (usedSet.has(h.id)) continue;
+        if (h.effect.kind !== 'story_trigger' && h.effect.kind !== 'read') continue;
+        const cx = offsetX + (h.x + h.width / 2) * displayTile;
+        const cy = offsetY + (h.y + 0.35) * displayTile;
+        ctx.save();
+        ctx.globalAlpha = 0.35 + pulse * 0.5;
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4 + pulse * 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
     // 4. Y-sorted entities (Player + NPCs in current mapId only)

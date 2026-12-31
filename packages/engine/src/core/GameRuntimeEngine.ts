@@ -81,12 +81,23 @@ export interface RuntimeSnapshot {
   unreadMailCount: number;
   nearbyInteractable: NearbyInteractable | null;
   activeEventAtCurrentMap: TimelineEvent | null;
+  activeObjective: { title: string; hint: string } | null;
+  usedHotspotIds: string[];
+}
+
+export interface ArcShiftNotice {
+  npcId: string;
+  npcName: string;
+  fromLabel: string;
+  toLabel: string;
+  transitionText: string;
 }
 
 export interface RuntimeCallbacks {
   onSnapshot?: (snap: RuntimeSnapshot) => void;
   onToast?: (msg: string) => void;
   onBackstageHint?: (entry: BackstageEntry) => void;
+  onArcShift?: (info: ArcShiftNotice) => void;
   onEndingReached?: (ending: EndingDef) => void;
   onOpenRestConfirm?: (hotspotTitle: string, text: string) => void;
   onOpenShop?: (title: string, text: string, items: ItemDef[]) => void;
@@ -460,6 +471,41 @@ export class GameRuntimeEngine {
     this.callbacks.onBackstageHint?.(full);
   }
 
+  public recordPrivateChatSuspicion(targetNpcId: string, bystanderIds: string[]) {
+    if (bystanderIds.length === 0) return;
+    const target = this.world.characters.find((c) => c.id === targetNpcId);
+    const onlookers = bystanderIds
+      .map((id) => this.world.characters.find((c) => c.id === id))
+      .filter((c): c is CharacterCard => Boolean(c));
+    if (!target || onlookers.length === 0) return;
+    const text = `第${this.day}日，看到你当众将${target.name}拉到一旁私下低语。`;
+    for (const o of onlookers) {
+      this.npcMemories[o.id] = [...(this.npcMemories[o.id] || []), text].slice(-14);
+    }
+    this.pushBackstage({
+      kind: 'bias_memory',
+      title: `私聊引起侧目 · ${onlookers.map((o) => o.name).join('、')}`,
+      detail: `你当着${onlookers.map((o) => o.name).join('、')}的面拉走了${target.name}私聊，旁观者记下了这一幕。`,
+      actorIds: onlookers.map((o) => o.id),
+      spoilerLevel: 'inferred',
+      mapId: this.player.mapId,
+    });
+    this.emitSnapshot();
+  }
+
+  public getActiveObjective(): { title: string; hint: string } | null {
+    if (this.activeEndingId) return null;
+    const list = this.world.objectives;
+    if (!list || list.length === 0) return null;
+    const ctx = this.getConditionContext();
+    for (const obj of list) {
+      if (obj.when && !evaluateCondition(obj.when, ctx)) continue;
+      if (evaluateCondition(obj.doneWhen, ctx)) continue;
+      return { title: obj.title, hint: obj.hint };
+    }
+    return null;
+  }
+
   public captureMilestone(label: string): MilestoneSnapshot {
     const snapshot: MilestoneSnapshot = {
       snapshotId: `ms_${Date.now().toString(36)}_${this.milestones.length + 1}`,
@@ -627,6 +673,7 @@ export class GameRuntimeEngine {
       const catalystMet = !nextStage.catalystFlag || Boolean(this.storyFlags[nextStage.catalystFlag]);
 
       if (entered && catalystMet) {
+        const fromLabel = stages[curIdx]?.label || '';
         runtime.stageId = nextStage.id;
         runtime.liminal = undefined;
         runtime.inertiaNotes = [nextStage.inertiaNote];
@@ -639,7 +686,13 @@ export class GameRuntimeEngine {
           actorIds: [char.id],
           spoilerLevel: 'observed',
         });
-        this.callbacks.onToast?.(`人物蜕变：${char.name}进入「${nextStage.label}」`);
+        this.callbacks.onArcShift?.({
+          npcId: char.id,
+          npcName: char.name,
+          fromLabel,
+          toLabel: nextStage.label,
+          transitionText: nextStage.transitionText,
+        });
       } else if (entered && !catalystMet && !runtime.liminal) {
         runtime.liminal = {
           fromStageId: stages[curIdx].id,
@@ -728,6 +781,10 @@ export class GameRuntimeEngine {
         activeParticleRecipe: particle,
         ambientTint,
         dt: this.paused ? 0 : rawDt,
+        usedHotspotIds: Object.keys(this.hotspotCooldowns).filter((k) => {
+          const cd = this.hotspotCooldowns[k];
+          return cd.usedOnce || cd.lastDay === this.day;
+        }),
       });
     }
 
@@ -1169,7 +1226,12 @@ export class GameRuntimeEngine {
         this.evaluateTriggers();
         this.evaluateEndings();
         this.emitSnapshot();
-        this.callbacks.onToast?.(eff.text || eff.title);
+        if (eff.text) {
+          this.setPaused(true);
+          this.callbacks.onOpenReadModal?.(eff.title, eff.text);
+        } else {
+          this.callbacks.onToast?.(eff.title);
+        }
         break;
       }
     }
@@ -1631,6 +1693,11 @@ export class GameRuntimeEngine {
       unreadMailCount: this.mailbox.filter((m) => !m.read || !m.claimed).length,
       nearbyInteractable: this.findNearbyInteractable(),
       activeEventAtCurrentMap,
+      activeObjective: this.getActiveObjective(),
+      usedHotspotIds: Object.keys(this.hotspotCooldowns).filter((k) => {
+        const cd = this.hotspotCooldowns[k];
+        return cd.usedOnce || cd.lastDay === this.day;
+      }),
     };
   }
 

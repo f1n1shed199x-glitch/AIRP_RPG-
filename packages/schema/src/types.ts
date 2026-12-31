@@ -524,6 +524,21 @@ export const WorldPackSchema = z.object({
   secrets: z.array(SecretDefSchema).optional(),
   endings: z.array(EndingDefSchema).optional(),
   defaultSpoilerMode: BackstageSpoilerLevelSchema.optional(),
+  objectives: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string(),
+      hint: z.string(),
+      when: ConditionSchema.optional(),
+      doneWhen: ConditionSchema,
+    })
+  ).optional(),
+  storyDossier: z.array(
+    z.object({
+      title: z.string(),
+      body: z.string(),
+    })
+  ).optional(),
 });
 export type WorldPack = z.infer<typeof WorldPackSchema>;
 

@@ -35,6 +35,7 @@ export interface TheaterTurnContext {
   brokenLieIds?: string[];
   playerEvidenceIds?: string[];
   directorImpulse?: string;
+  isPrivate?: boolean;
   globalWorldBookAdditions: string[];
   activeEvent?: TimelineEvent;
   history: TheaterMessage[];
@@ -490,11 +491,14 @@ export class NarrativeKernel {
     }
 
     const replies = [{ npcId: lead.id, name: lead.name, text: leadReply }];
-    if (second) {
+    // In private 1v1 mode never chime in; in public mode chime in only when relevant or by chance
+    const isRelevantTopic = /大家|众人|谁|凶手|大家|怀疑|传闻|事件/.test(input);
+    const shouldChimeIn = !ctx.isPrivate && Boolean(second) && (isRelevantTopic || Boolean(ctx.activeEvent) || Math.random() < 0.35);
+    if (shouldChimeIn && second) {
       replies.push({
         npcId: second.id,
         name: second.name,
-        text: `我也听见了，${lead.name}说得在理。你若有什么盘算，随时算我一份。`,
+        text: `（在一旁插话）我也听见了，${lead.name}说得不无道理。若需要旁证，我可以作证。`,
       });
     }
 
