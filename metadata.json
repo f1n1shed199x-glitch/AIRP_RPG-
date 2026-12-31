@@ -1,0 +1,6 @@
+{
+  "name": "AIRP Visualized Studio & Exporter",
+  "description": "Data-driven AIRP sandbox RPG authoring studio, pixel canvas engine, and cross-platform standalone game exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
