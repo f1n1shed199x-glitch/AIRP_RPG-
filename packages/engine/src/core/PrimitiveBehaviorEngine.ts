@@ -7,6 +7,7 @@ import {
   TimelineEvent,
   TimelineEventStatus,
   UniversalMap,
+  VitalState,
   WorldPack,
 } from '@airp/schema';
 import { ConditionContext, evaluateCondition } from './ConditionEvaluator';
@@ -74,12 +75,40 @@ export class PrimitiveBehaviorEngine {
     }
   }
 
-  public getAgentsInMap(mapId: string): LiveNpcAgent[] {
+  public getAgentsInMap(mapId: string, vitalStates?: Record<string, VitalState>): LiveNpcAgent[] {
     const out: LiveNpcAgent[] = [];
     for (const a of this.agents.values()) {
-      if (a.mapId === mapId) out.push(a);
+      if (a.mapId !== mapId) continue;
+      if (vitalStates && (vitalStates[a.id] ?? 'alive') !== 'alive') continue;
+      out.push(a);
     }
     return out;
+  }
+
+  /**
+   * Detect active NPC pairs occupying the same map (used for offscreen batched encounter simulation).
+   */
+  public findSameMapEncounters(
+    world: WorldPack,
+    ctx: ConditionContext,
+    activeEvents: TimelineEvent[],
+    vitalStates?: Record<string, VitalState>
+  ): Array<{ mapId: string; npcIds: string[] }> {
+    const byMap = new Map<string, string[]>();
+    for (const char of world.characters) {
+      if (vitalStates && (vitalStates[char.id] ?? 'alive') !== 'alive') continue;
+      const slot = this.resolveScheduleSlot(char, ctx, activeEvents);
+      const list = byMap.get(slot.mapId) || [];
+      list.push(char.id);
+      byMap.set(slot.mapId, list);
+    }
+    const encounters: Array<{ mapId: string; npcIds: string[] }> = [];
+    for (const [mapId, npcIds] of byMap.entries()) {
+      if (npcIds.length >= 2) {
+        encounters.push({ mapId, npcIds });
+      }
+    }
+    return encounters;
   }
 
   public getAgent(npcId: string): LiveNpcAgent | undefined {
@@ -157,6 +186,7 @@ export class PrimitiveBehaviorEngine {
     for (const char of world.characters) {
       const agent = this.agents.get(char.id);
       if (!agent) continue;
+      if (ctx.npcVitalStates && (ctx.npcVitalStates[char.id] ?? 'alive') !== 'alive') continue;
 
       const slot = this.resolveScheduleSlot(char, ctx, activeEvents);
       const targetMap = mapById.get(slot.mapId);

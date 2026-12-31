@@ -1,9 +1,12 @@
 import {
+  ArcRuntimeState,
   CharacterCard,
   DeltaSettlement,
   DeltaSettlementSchema,
+  EvidenceDef,
   LLMConfig,
   ModelSlotConfig,
+  OffscreenSceneSummary,
   TimelineEvent,
   WorldPack,
 } from '@airp/schema';
@@ -28,10 +31,22 @@ export interface TheaterTurnContext {
   npcAffinity: Record<string, number>;
   npcMemories: Record<string, string[]>;
   npcRumors: Record<string, string[]>;
+  npcArcStates?: Record<string, ArcRuntimeState>;
+  brokenLieIds?: string[];
+  playerEvidenceIds?: string[];
+  directorImpulse?: string;
   globalWorldBookAdditions: string[];
   activeEvent?: TimelineEvent;
   history: TheaterMessage[];
   playerInput: string;
+}
+
+export interface EvidencePresentResult {
+  matchedLie: boolean;
+  brokenLieId?: string;
+  setFlagOnBreak?: string;
+  narratorLine: string;
+  reply: { npcId: string; name: string; text: string };
 }
 
 export const DEFAULT_LLM_CONFIG: LLMConfig = {
@@ -133,41 +148,277 @@ function clamp(n: number, min: number, max: number): number {
 
 export class NarrativeKernel {
   /**
-   * Build strictly isolated limited-perspective prompt context per participating NPC.
+   * Cache-friendly Prefix 1: World-level static rules & lore (shared across all NPCs & turns).
    */
-  public static buildLimitedPerspectivePrompt(ctx: TheaterTurnContext): string {
-    const worldBook = [...ctx.world.globalWorldBook, ...ctx.globalWorldBookAdditions].join('\n- ');
-    const castBlocks = ctx.participants
+  public static buildWorldStaticPrefix(world: WorldPack): string {
+    const staticLore = world.globalWorldBook.join('\n- ');
+    return [
+      `你是沙盒角色扮演游戏《${world.name}》的旁白导演（Narrator Director）与在场角色扮演者。`,
+      `核心规则：`,
+      `1. 严格遵守有限信息视角：每个角色只能基于自身人设、合法证物与亲历/听闻记忆发言，不得上帝视角剧透他人未告知的秘密。`,
+      `2. 严禁迎合玩家空口质问：若玩家未出示合法证物/证词就声称知晓隐秘真相，角色必须保持戒备、装傻或反击，绝不轻易认罪。`,
+      `公共世界常识：\n- ${staticLore}`,
+    ].join('\n');
+  }
+
+  /**
+   * Cache-friendly Prefix 2: Character semi-static core identity, perception filters, arc stage & cover stories.
+   */
+  public static buildCharacterSemiStaticPrefix(
+    npc: CharacterCard,
+    arcState?: ArcRuntimeState,
+    brokenLieIds?: string[]
+  ): string {
+    const stageDef = arcState
+      ? npc.arcStages?.find((s) => s.id === arcState.stageId)
+      : npc.arcStages?.[0];
+    const filterNote = npc.perceptionFilters?.length
+      ? npc.perceptionFilters.map((f) => `${f.topic}→${f.bias}`).join('；')
+      : '无特殊偏见';
+    const arcNote = stageDef
+      ? `当前成长阶段：${stageDef.label}（旧习惯残余：${arcState?.inertiaNotes.join('；') || stageDef.inertiaNote}）`
+      : '';
+    const liminalNote = arcState?.liminal
+      ? `【动摇缓冲态】正从旧立场动摇，说话偶尔流露矛盾与迟疑（${arcState.liminal.catalystHint || '仍试图维持旧姿态'}）`
+      : '';
+    const activeLies = (npc.lies || []).filter((l) => !brokenLieIds?.includes(l.id));
+    const lieNote = activeLies.length
+      ? `【未击穿的预制说辞】\n${activeLies.map((l) => `- 关于「${l.topic}」：坚持说辞“${l.coverStory}”`).join('\n')}`
+      : '';
+    const personalLore = npc.personalWorldBook.join('；') || '无';
+
+    return [
+      `【角色 ${npc.name} (${npc.id}) · ${npc.title}】`,
+      `性格与背景：${npc.bio}`,
+      `说话风格：${npc.speechStyle}`,
+      `认知偏见滤镜：${filterNote}`,
+      `个人认知边界：${personalLore}`,
+      arcNote,
+      liminalNote,
+      lieNote,
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  /**
+   * Dynamic Suffix: Volatile per-turn state (time, weather, memories, dynamic news, active event, evidence).
+   */
+  public static buildDynamicTurnSuffix(ctx: TheaterTurnContext): string {
+    const dynamicLore = ctx.globalWorldBookAdditions.length
+      ? `\n最新公开新闻：\n- ${ctx.globalWorldBookAdditions.slice(-6).join('\n- ')}`
+      : '';
+    const castDynamic = ctx.participants
       .map((npc) => {
         const aff = ctx.npcAffinity[npc.id] ?? npc.initialAffinity;
         const memories = (ctx.npcMemories[npc.id] || []).slice(-6).join('；') || '暂无特别往事';
         const rumors = (ctx.npcRumors[npc.id] || []).slice(-4).join('；') || '暂无听闻传言';
-        const personalLore = npc.personalWorldBook.join('；') || '无';
-        return [
-          `【角色 ${npc.name} (${npc.id}) · ${npc.title}】`,
-          `性格与背景：${npc.bio}`,
-          `说话风格：${npc.speechStyle}`,
-          `当前与玩家好感：${aff}（隐藏秘密仅在高好感或契机合适时含蓄流露：${npc.hiddenSecret}）`,
-          `个人认知边界：${personalLore}`,
-          `亲历记忆：${memories}`,
-          `听闻流言：${rumors}`,
-        ].join('\n');
+        return `${npc.name}：好感 ${aff} | 隐藏秘密（仅契机与实锤成立时流露：${npc.hiddenSecret}） | 亲历记忆：${memories} | 听闻流言：${rumors}`;
       })
-      .join('\n\n');
-
+      .join('\n');
+    const evidenceNames = (ctx.playerEvidenceIds || [])
+      .map((id) => ctx.world.evidences?.find((e) => e.id === id)?.name || id)
+      .join('、');
     const eventNote = ctx.activeEvent
       ? `\n【当前活跃大事件】${ctx.activeEvent.title}\n事件提要：${ctx.activeEvent.promptBrief}`
       : '';
+    const impulseNote = ctx.directorImpulse ? `\n【导演引力念头】${ctx.directorImpulse}` : '';
 
     return [
-      `你是沙盒角色扮演游戏《${ctx.world.name}》的旁白导演（Narrator Director）与在场角色扮演者。`,
-      `严格遵守有限信息视角：每个角色只能基于自身人设、个人世界书、亲历记忆和听闻流言发言，不得上帝视角剧透他人未告知的秘密。`,
-      `当前场景：${ctx.mapName} | 第 ${ctx.day} 日 ${Math.floor(ctx.hour)}:00 | 天气/氛围：${ctx.weatherLabel}`,
-      `公共世界书：\n- ${worldBook}`,
+      `\n当前场景：${ctx.mapName} | 第 ${ctx.day} 日 ${Math.floor(ctx.hour)}:00 | 天气/氛围：${ctx.weatherLabel}`,
+      dynamicLore,
       eventNote,
-      `\n在场角色：\n${castBlocks}`,
+      impulseNote,
+      evidenceNames ? `玩家已合法掌握的证物（尚未主动出示前角色不知）：${evidenceNames}` : '',
+      `\n在场角色实时状态：\n${castDynamic}`,
       `\n输出要求：先用 1 句凝练的中文旁白描写动作或氛围，随后由在场 1-2 位最相关角色自然回应玩家，保持沉浸感与鲜明口吻，总计 120-220 字。`,
-    ].join('\n');
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  /**
+   * Build strictly ordered cache-friendly limited-perspective prompt context per participating NPC.
+   */
+  public static buildLimitedPerspectivePrompt(ctx: TheaterTurnContext): string {
+    const prefix1 = this.buildWorldStaticPrefix(ctx.world);
+    const prefix2 = ctx.participants
+      .map((npc) =>
+        this.buildCharacterSemiStaticPrefix(npc, ctx.npcArcStates?.[npc.id], ctx.brokenLieIds)
+      )
+      .join('\n\n');
+    const suffix = this.buildDynamicTurnSuffix(ctx);
+    return `${prefix1}\n\n${prefix2}\n${suffix}`;
+  }
+
+  /**
+   * Generate a biased subjective memory string using the character's perception filters.
+   */
+  public static generateBiasedMemory(
+    char: CharacterCard,
+    rawFact: string,
+    day: number
+  ): { interpretation: string; biasTag?: string } {
+    const matched = (char.perceptionFilters || []).find((f) => rawFact.includes(f.topic));
+    if (matched) {
+      return {
+        interpretation: `第${day}日，${char.name}眼中的解读：${matched.bias}（源于：${rawFact}）`,
+        biasTag: matched.topic,
+      };
+    }
+    return {
+      interpretation: `第${day}日，${rawFact}`,
+    };
+  }
+
+  /**
+   * Ace Attorney-style evidence presentation against a target NPC's cover stories.
+   */
+  public static async presentEvidenceTurn(
+    llm: LLMConfig,
+    ctx: TheaterTurnContext,
+    evidence: EvidenceDef
+  ): Promise<EvidencePresentResult> {
+    const target = ctx.participants[0];
+    const lie = (target.lies || []).find(
+      (l) =>
+        !ctx.brokenLieIds?.includes(l.id) &&
+        l.brokenByEvidenceIds.includes(evidence.id)
+    );
+
+    if (lie) {
+      // Deterministic core breakthrough with optional LLM flavor polish
+      const systemPrompt = `${this.buildLimitedPerspectivePrompt(ctx)}\n\n玩家刚刚当众出示了致命证物【${evidence.name}】（${evidence.detail}），击穿了${target.name}关于「${lie.topic}」的谎言！请保留破防震惊的台词张力。`;
+      const raw = await callClientDirectLLM(
+        llm.reasoning,
+        systemPrompt,
+        `参考破防反应：${lie.brokenReaction}\n请返回 JSON：{"narrator":"一句氛围描写","text":"${target.name}的破防回应"}`,
+        true,
+        10000
+      );
+      let narratorLine = `你将【${evidence.name}】重重拍在桌上，空气骤然凝固。${target.name}的脸色瞬间失血！`;
+      let replyText = lie.brokenReaction;
+      if (raw) {
+        const parsed = extractJsonBlock(raw) as { narrator?: string; text?: string } | null;
+        if (parsed?.text?.trim()) replyText = parsed.text.trim();
+        if (parsed?.narrator?.trim()) narratorLine = parsed.narrator.trim();
+      }
+      return {
+        matchedLie: true,
+        brokenLieId: lie.id,
+        setFlagOnBreak: lie.setFlagOnBreak,
+        narratorLine,
+        reply: { npcId: target.id, name: target.name, text: replyText },
+      };
+    }
+
+    // Check if this evidence already broke a lie or is unrelated
+    const alreadyBroken = (target.lies || []).find(
+      (l) => ctx.brokenLieIds?.includes(l.id) && l.brokenByEvidenceIds.includes(evidence.id)
+    );
+    if (alreadyBroken) {
+      return {
+        matchedLie: false,
+        narratorLine: `${target.name}盯着桌上的【${evidence.name}】，沉默地别开视线。`,
+        reply: {
+          npcId: target.id,
+          name: target.name,
+          text: `我已经无话可说了……关于「${alreadyBroken.topic}」，那件东西确实证明我说谎了。`,
+        },
+      };
+    }
+
+    return {
+      matchedLie: false,
+      narratorLine: `你亮出了【${evidence.name}】，${target.name}目光微动，仔细打量了一番。`,
+      reply: {
+        npcId: target.id,
+        name: target.name,
+        text: evidence.relatedNpcIds?.includes(target.id)
+          ? `这件「${evidence.name}」的确蹊跷……但我劝你最好先理清它的来龙去脉，单凭这个还定不了我的罪。`
+          : `这东西确实值得留意，不过它与我刚才说的话并没有直接冲突。或许你该拿给更知情的人看。`,
+      },
+    };
+  }
+
+  /**
+   * L1 Offscreen Encounter Summarizer (uses fast tier, zero verbose dialogue tokens).
+   */
+  public static async summarizeOffscreenEncounter(
+    llm: LLMConfig,
+    world: WorldPack,
+    participants: CharacterCard[],
+    mapName: string,
+    day: number,
+    hour: number
+  ): Promise<OffscreenSceneSummary> {
+    const names = participants.map((p) => p.name).join('与');
+    const fallbackSummary = `第${day}日 ${Math.floor(hour)}:00，${names}在${mapName}短暂碰面，低声交换了几句关切与猜疑后各自散开。`;
+    const fallbackSeed = `${participants[0].name}压低声音提醒${participants[1]?.name || '同伴'}留意庄园里的异常动静。`;
+
+    const raw = await callClientDirectLLM(
+      llm.fast,
+      `你是后台因果摘要器。为两名角色在${mapName}的偶遇生成极短的 JSON 因果摘要，不要写长对白。`,
+      `角色：${participants.map((p) => `${p.name}(${p.title}，秘密：${p.hiddenSecret})`).join('；')}\n时间：第${day}日 ${Math.floor(hour)}:00\n返回 JSON：{"summary":"一句话结果","dialogueSeed":"供偷听懒加载展开的一句核心冲突引子"}`,
+      true,
+      8000
+    );
+
+    let summary = fallbackSummary;
+    let dialogueSeed = fallbackSeed;
+    if (raw) {
+      const parsed = extractJsonBlock(raw) as { summary?: string; dialogueSeed?: string } | null;
+      if (parsed?.summary?.trim()) summary = parsed.summary.trim().slice(0, 180);
+      if (parsed?.dialogueSeed?.trim()) dialogueSeed = parsed.dialogueSeed.trim().slice(0, 140);
+    }
+
+    return {
+      id: `off_${day}_${Math.floor(hour)}_${participants.map((p) => p.id).join('_')}`,
+      day,
+      hour,
+      mapId: world.maps.find((m) => m.displayName === mapName)?.mapId || world.maps[0].mapId,
+      participantIds: participants.map((p) => p.id),
+      summary,
+      dialogueSeed,
+    };
+  }
+
+  /**
+   * L2 Eavesdropping Lazy Expansion (uses balanced tier only when player enters acoustic range).
+   */
+  public static async expandOverheardBeat(
+    llm: LLMConfig,
+    summary: OffscreenSceneSummary,
+    participants: CharacterCard[]
+  ): Promise<Array<{ speakerName: string; text: string }>> {
+    if (summary.expandedLines?.length) return summary.expandedLines;
+    const a = participants[0];
+    const b = participants[1] || a;
+
+    const raw = await callClientDirectLLM(
+      llm.balanced,
+      `你是潜行偷听演出器。根据既定因果摘要展开 2-3 句简短窃窃私语，绝不改变既定结果。`,
+      `摘要：${summary.summary}\n引子：${summary.dialogueSeed}\n人物：${a.name}(${a.speechStyle})、${b.name}(${b.speechStyle})\n返回 JSON：{"lines":[{"speakerName":"...","text":"..."}]}`,
+      true,
+      9000
+    );
+
+    if (raw) {
+      const parsed = extractJsonBlock(raw) as {
+        lines?: Array<{ speakerName?: string; text?: string }>;
+      } | null;
+      if (parsed?.lines?.length) {
+        const clean = parsed.lines
+          .filter((l) => l.speakerName && l.text)
+          .map((l) => ({ speakerName: String(l.speakerName), text: String(l.text) }));
+        if (clean.length > 0) return clean;
+      }
+    }
+
+    return [
+      { speakerName: a.name, text: `“……你听见昨晚的动静了吗？别站太近，${summary.dialogueSeed}”` },
+      { speakerName: b.name, text: `“嘘！走廊木板会响。这件事在查清前绝不能让外人知道。”` },
+    ];
   }
 
   public static async generateTheaterTurn(

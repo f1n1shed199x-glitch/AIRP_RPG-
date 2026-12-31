@@ -31,7 +31,7 @@ interface LeftFourInOneWorkbenchProps {
   savedProjects: StudioProjectRecord[];
   validationReport: ValidationReport;
   llmConfig: LLMConfig;
-  onSwitchSample: (which: 'oakbrook' | 'greytower') => void;
+  onSwitchSample: (which: 'blackreef' | 'oakbrook' | 'greytower') => void;
   onCreateBlank: () => void;
   onLoadSavedProject: (rec: StudioProjectRecord) => void;
   onRefreshSavedProjects: () => void;
@@ -160,7 +160,7 @@ export const LeftFourInOneWorkbench: React.FC<LeftFourInOneWorkbenchProps> = ({
         {pane === 'projects' && (
           <div className="space-y-2">
             <div className="flex items-center justify-between text-[11px] text-slate-400">
-              <span>内置双题材示例</span>
+              <span>内置三题材示例</span>
               <button
                 type="button"
                 onClick={onCreateBlank}
@@ -170,6 +170,19 @@ export const LeftFourInOneWorkbench: React.FC<LeftFourInOneWorkbenchProps> = ({
                 空白
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => onSwitchSample('blackreef')}
+              className={`w-full rounded-lg border px-2.5 py-2 text-left transition ${
+                activeProjectKey === 'blackreef'
+                  ? 'border-amber-500/70 bg-slate-900 text-white'
+                  : 'border-slate-800/80 bg-slate-950 text-slate-300 hover:bg-slate-900/60'
+              }`}
+            >
+              <div className="font-semibold">《黑礁庄园：七声潮钟》</div>
+              <div className="mt-0.5 text-[11px] text-amber-300/80">孤岛推理 · 证物/窥镜/回溯</div>
+            </button>
 
             <button
               type="button"

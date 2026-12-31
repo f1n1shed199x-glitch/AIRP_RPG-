@@ -3,6 +3,15 @@ import { z } from 'zod';
 export const FacingSchema = z.enum(['up', 'down', 'left', 'right']);
 export type Facing = z.infer<typeof FacingSchema>;
 
+export const CharacterRoleSchema = z.enum(['local', 'major', 'core']);
+export type CharacterRole = z.infer<typeof CharacterRoleSchema>;
+
+export const VitalStateSchema = z.enum(['alive', 'incapacitated', 'missing', 'dead']);
+export type VitalState = z.infer<typeof VitalStateSchema>;
+
+export const BackstageSpoilerLevelSchema = z.enum(['observed', 'inferred', 'omniscient']);
+export type BackstageSpoilerLevel = z.infer<typeof BackstageSpoilerLevelSchema>;
+
 export const MovementPrimitiveSchema = z.enum([
   'occupy_face',
   'group_interact',
@@ -19,7 +28,10 @@ export interface Condition {
   minResource?: { id: string; value: number };
   maxResource?: { id: string; value: number };
   hasItem?: { id: string; qty?: number };
+  hasEvidence?: string;
   minAffinity?: { npcId: string; value: number };
+  vitalStateIs?: { npcId: string; state: VitalState };
+  arcStageIs?: { npcId: string; stageId: string };
   minHour?: number;
   maxHour?: number;
   weatherIn?: string[];
@@ -36,7 +48,10 @@ export const ConditionSchema: z.ZodType<Condition> = z.lazy(() =>
     minResource: z.object({ id: z.string(), value: z.number() }).optional(),
     maxResource: z.object({ id: z.string(), value: z.number() }).optional(),
     hasItem: z.object({ id: z.string(), qty: z.number().int().positive().optional() }).optional(),
+    hasEvidence: z.string().optional(),
     minAffinity: z.object({ npcId: z.string(), value: z.number() }).optional(),
+    vitalStateIs: z.object({ npcId: z.string(), state: VitalStateSchema }).optional(),
+    arcStageIs: z.object({ npcId: z.string(), stageId: z.string() }).optional(),
     minHour: z.number().min(0).max(24).optional(),
     maxHour: z.number().min(0).max(24).optional(),
     weatherIn: z.array(z.string()).optional(),
@@ -63,6 +78,13 @@ export const WeatherWeightSchema = z.object({
   ambientTint: z.string().optional(),
 });
 
+export const TimeSlotDefSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  hour: z.number().min(0).max(24),
+});
+export type TimeSlotDef = z.infer<typeof TimeSlotDefSchema>;
+
 export const CalendarConfigSchema = z.object({
   cycles: z.array(z.string()).min(1),
   daysPerCycle: z.number().int().min(1).max(90),
@@ -72,6 +94,8 @@ export const CalendarConfigSchema = z.object({
   forceRolloverHour: z.number().min(1).max(24),
   lateOrCurfewLabel: z.string().default('夜深'),
   realMinutesPerGameHour: z.number().positive().default(5),
+  clockMode: z.enum(['realtime', 'slot']).optional(),
+  timeSlots: z.array(TimeSlotDefSchema).optional(),
   timeTints: z.array(TimeTintSchema),
   weatherWeights: z.array(WeatherWeightSchema).min(1),
 });
@@ -105,6 +129,7 @@ export const ItemEffectSchema = z.object({
   resourceDeltas: z.record(z.string(), z.number()).optional(),
   setFlags: z.record(z.string(), z.boolean()).optional(),
   grantItems: z.array(z.object({ id: z.string(), qty: z.number().int() })).optional(),
+  grantEvidenceIds: z.array(z.string()).optional(),
   tileAction: z.string().optional(),
   hotspotAction: z.string().optional(),
   message: z.string().optional(),
@@ -193,6 +218,7 @@ export const HotspotEffectSchema = z.object({
   text: z.string().optional(),
   shopItemIds: z.array(z.string()).optional(),
   grantItems: z.array(z.object({ id: z.string(), qty: z.number().int() })).optional(),
+  grantEvidenceIds: z.array(z.string()).optional(),
   resourceDeltas: z.record(z.string(), z.number()).optional(),
   setFlags: z.record(z.string(), z.boolean()).optional(),
   appendWorldBook: z.string().optional(),
@@ -230,6 +256,16 @@ export const MapLayerSchema = z.object({
   data: z.array(z.string()), // width * height tile IDs
 });
 
+export const AcousticZoneSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  x: z.number().int().min(0),
+  y: z.number().int().min(0),
+  width: z.number().int().min(1),
+  height: z.number().int().min(1),
+});
+export type AcousticZone = z.infer<typeof AcousticZoneSchema>;
+
 export const UniversalMapSchema = z.object({
   mapId: z.string(),
   zoneId: z.string(),
@@ -243,6 +279,7 @@ export const UniversalMapSchema = z.object({
   warps: z.array(WarpSchema).default([]),
   hotspots: z.array(HotspotSchema).default([]),
   anchors: z.array(AnchorSchema).default([]),
+  acousticZones: z.array(AcousticZoneSchema).optional(),
 });
 export type UniversalMap = z.infer<typeof UniversalMapSchema>;
 
@@ -282,6 +319,34 @@ export const CharacterAppearanceSchema = z.object({
   hairStyle: z.enum(['short', 'long', 'bob', 'spiky', 'bun']).default('short'),
 });
 
+export const PerceptionFilterSchema = z.object({
+  topic: z.string(),
+  bias: z.string(),
+  trustWeight: z.number().min(-1).max(1).default(0),
+});
+export type PerceptionFilter = z.infer<typeof PerceptionFilterSchema>;
+
+export const ArcStageSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  enterWhen: ConditionSchema,
+  exitWhen: ConditionSchema.optional(),
+  catalystFlag: z.string().optional(),
+  transitionText: z.string(),
+  inertiaNote: z.string(),
+});
+export type ArcStage = z.infer<typeof ArcStageSchema>;
+
+export const LieEntrySchema = z.object({
+  id: z.string(),
+  topic: z.string(),
+  coverStory: z.string(),
+  brokenByEvidenceIds: z.array(z.string()).min(1),
+  brokenReaction: z.string(),
+  setFlagOnBreak: z.string().optional(),
+});
+export type LieEntry = z.infer<typeof LieEntrySchema>;
+
 export const CharacterCardSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -289,6 +354,12 @@ export const CharacterCardSchema = z.object({
   bio: z.string(),
   speechStyle: z.string(),
   hiddenSecret: z.string(),
+  role: CharacterRoleSchema.optional(),
+  socialOpenness: z.number().min(0).max(100).optional(),
+  perceptionFilters: z.array(PerceptionFilterSchema).optional(),
+  arcStages: z.array(ArcStageSchema).optional(),
+  lies: z.array(LieEntrySchema).optional(),
+  initialVitalState: VitalStateSchema.optional(),
   relationships: z.record(z.string(), z.string()).default({}),
   giftPreferences: z.object({
     loved: z.array(z.string()).default([]),
@@ -314,6 +385,7 @@ export const TriggerDefSchema = z.object({
     setFlags: z.record(z.string(), z.boolean()).optional(),
     resourceDeltas: z.record(z.string(), z.number()).optional(),
     grantItems: z.array(z.object({ id: z.string(), qty: z.number().int() })).optional(),
+    grantEvidenceIds: z.array(z.string()).optional(),
     appendWorldBook: z.string().optional(),
     toastMessage: z.string().optional(),
     queueMail: z.object({
@@ -336,10 +408,60 @@ export const TimelineEventStatusSchema = z.enum([
 ]);
 export type TimelineEventStatus = z.infer<typeof TimelineEventStatusSchema>;
 
+export const EvidenceDefSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: z.enum(['physical', 'testimony']),
+  icon: z.string(),
+  description: z.string(),
+  detail: z.string(),
+  relatedNpcIds: z.array(z.string()).optional(),
+});
+export type EvidenceDef = z.infer<typeof EvidenceDefSchema>;
+
+export const SecretDefSchema = z.object({
+  id: z.string(),
+  fact: z.string(),
+  distortedGen2: z.string(),
+  distortedGen3: z.string(),
+  initialKnowerIds: z.array(z.string()),
+  viralThresholdRatio: z.number().min(0.1).max(1).optional(),
+  triggerFlags: z.array(z.string()).optional(),
+});
+export type SecretDef = z.infer<typeof SecretDefSchema>;
+
+export const EndingDefSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  subtitle: z.string(),
+  priority: z.number().int().default(10),
+  when: ConditionSchema.optional(),
+  epilogue: z.string(),
+  unlockOmniscient: z.boolean().optional(),
+});
+export type EndingDef = z.infer<typeof EndingDefSchema>;
+
+export const TimelineOutcomeSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  priority: z.number().int().default(10),
+  when: ConditionSchema.optional(),
+  summary: z.string(),
+  worldBookEntry: z.string(),
+  setFlags: z.record(z.string(), z.boolean()).optional(),
+  vitalChanges: z.record(z.string(), VitalStateSchema).optional(),
+  grantEvidenceIds: z.array(z.string()).optional(),
+  resourceDeltas: z.record(z.string(), z.number()).optional(),
+});
+export type TimelineOutcome = z.infer<typeof TimelineOutcomeSchema>;
+
 export const TimelineEventSchema = z.object({
   id: z.string(),
   title: z.string(),
   source: z.enum(['authored', 'ai_planned']).default('authored'),
+  kind: z.enum(['main', 'side']).optional(),
+  milestone: z.boolean().optional(),
+  propagation: z.enum(['private', 'faction', 'public']).optional(),
   triggerDay: z.number().int().min(1),
   triggerCondition: ConditionSchema.optional(),
   startHour: z.number().min(0).max(24).default(9),
@@ -351,6 +473,7 @@ export const TimelineEventSchema = z.object({
   publicNotice: z.string(),
   promptBrief: z.string(),
   envOverride: z.string().optional(),
+  outcomes: z.array(TimelineOutcomeSchema).optional(),
   scheduleOverrides: z.array(
     z.object({
       npcId: z.string(),
@@ -397,6 +520,10 @@ export const WorldPackSchema = z.object({
   maps: z.array(UniversalMapSchema).min(1),
   characters: z.array(CharacterCardSchema).default([]),
   timelineEvents: z.array(TimelineEventSchema).default([]),
+  evidences: z.array(EvidenceDefSchema).optional(),
+  secrets: z.array(SecretDefSchema).optional(),
+  endings: z.array(EndingDefSchema).optional(),
+  defaultSpoilerMode: BackstageSpoilerLevelSchema.optional(),
 });
 export type WorldPack = z.infer<typeof WorldPackSchema>;
 
@@ -518,10 +645,71 @@ export interface DayRolloverReport {
   reason: 'rest_hotspot' | 'hud_sleep' | 'force_rollover';
 }
 
+export interface MemoryRecord {
+  id: string;
+  ownerId: string;
+  day: number;
+  hour: number;
+  rawFact: string;
+  interpretation: string;
+  sourceKind: 'witnessed' | 'rumor' | 'direct' | 'offscreen' | 'legacy';
+  sourceNpcId?: string;
+  biasTag?: string;
+  generation?: number;
+}
+
+export interface BackstageEntry {
+  id: string;
+  branchId: string;
+  day: number;
+  hour: number;
+  kind: 'bias_memory' | 'contradiction' | 'offscreen_social' | 'rumor_spread' | 'arc_shift' | 'night_whisper' | 'crime_shadow';
+  title: string;
+  detail: string;
+  omniscientDetail?: string;
+  actorIds: string[];
+  spoilerLevel: BackstageSpoilerLevel;
+  mapId?: string;
+}
+
+export interface ArcRuntimeState {
+  stageId: string;
+  liminal?: {
+    fromStageId: string;
+    toStageId: string;
+    sinceDay: number;
+    catalystHint?: string;
+  };
+  inertiaNotes: string[];
+}
+
+export interface OffscreenSceneSummary {
+  id: string;
+  day: number;
+  hour: number;
+  mapId: string;
+  participantIds: string[];
+  summary: string;
+  dialogueSeed: string;
+  expandedLines?: Array<{ speakerName: string; text: string }>;
+}
+
+export interface MilestoneSnapshot {
+  snapshotId: string;
+  label: string;
+  day: number;
+  hour: number;
+  branchId: string;
+  createdAt: string;
+  state: GameSaveState;
+}
+
 export interface GameSaveState {
   slotId: string;
   worldId: string;
   savedAt: string;
+  saveVersion?: number;
+  branchId?: string;
   day: number;
   hour: number; // 0..24 continuous float
   weatherTag: string;
@@ -548,4 +736,15 @@ export interface GameSaveState {
   chronicle: ChronicleEntry[];
   mailbox: MailMessage[];
   pendingMail: Omit<MailMessage, 'id' | 'dayDelivered' | 'read' | 'claimed'>[];
+  playerEvidence?: string[];
+  npcVitalStates?: Record<string, VitalState>;
+  npcArcStates?: Record<string, ArcRuntimeState>;
+  memoryRecords?: MemoryRecord[];
+  brokenLieIds?: string[];
+  secretKnowers?: Record<string, Array<{ npcId: string; generation: number; text: string }>>;
+  backstageFeed?: BackstageEntry[];
+  nightWhispers?: string[];
+  milestones?: MilestoneSnapshot[];
+  activeEndingId?: string;
+  overheardCache?: OffscreenSceneSummary[];
 }

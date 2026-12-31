@@ -75,6 +75,7 @@ export class PackValidator {
     const npcById = new Map((world.characters || []).map((c) => [c.id, c]));
     const activityById = new Map((world.activities || []).map((a) => [a.id, a]));
     const itemById = new Map((world.items || []).map((i) => [i.id, i]));
+    const evidenceById = new Map((world.evidences || []).map((e) => [e.id, e]));
     const resourceById = new Map((world.resources || []).map((r) => [r.id, r]));
     const particleById = new Map((world.environmentParticles || []).map((p) => [p.id, p]));
     const weatherTags = new Set((world.calendar?.weatherWeights || []).map((w) => w.tag));
@@ -214,6 +215,42 @@ export class PackValidator {
           targetId,
           mapId,
           message: `好感条件引用了不存在的角色 "${cond.minAffinity.npcId}"。`,
+          suggestion: '检查 characters 中的角色 ID。',
+        });
+      }
+      if (cond.hasEvidence && !evidenceById.has(cond.hasEvidence)) {
+        push({
+          severity: 'error',
+          code: 'INVALID_CONDITION_EVIDENCE',
+          path,
+          targetType,
+          targetId,
+          mapId,
+          message: `条件引用了不存在的证物 "${cond.hasEvidence}"。`,
+          suggestion: '请在 evidences 列表中注册该证物或修正 ID。',
+        });
+      }
+      if (cond.vitalStateIs && !npcById.has(cond.vitalStateIs.npcId)) {
+        push({
+          severity: 'error',
+          code: 'INVALID_CONDITION_VITAL_NPC',
+          path,
+          targetType,
+          targetId,
+          mapId,
+          message: `生命状态条件引用了不存在的角色 "${cond.vitalStateIs.npcId}"。`,
+          suggestion: '检查 characters 中的角色 ID。',
+        });
+      }
+      if (cond.arcStageIs && !npcById.has(cond.arcStageIs.npcId)) {
+        push({
+          severity: 'error',
+          code: 'INVALID_CONDITION_ARC_NPC',
+          path,
+          targetType,
+          targetId,
+          mapId,
+          message: `弧光阶段条件引用了不存在的角色 "${cond.arcStageIs.npcId}"。`,
           suggestion: '检查 characters 中的角色 ID。',
         });
       }
@@ -429,6 +466,45 @@ export class PackValidator {
           message: `大事件 "${ev.title}" 的环境覆写 "${ev.envOverride}" 未在天气或粒子配方中注册。`,
           suggestion: '改为已注册的天气标签或环境粒子配方 ID。',
         });
+      }
+    }
+
+    // 7b. Evidences, Secrets & Endings
+    for (const sec of world.secrets || []) {
+      for (const knowerId of sec.initialKnowerIds) {
+        if (!npcById.has(knowerId)) {
+          push({
+            severity: 'error',
+            code: 'SECRET_INVALID_KNOWER',
+            path: `secrets.${sec.id}.initialKnowerIds`,
+            targetType: 'world',
+            targetId: sec.id,
+            message: `秘密 "${sec.id}" 引用了不存在的初始知情角色 "${knowerId}"。`,
+            suggestion: '移除无效角色 ID 或补充对应人物卡。',
+          });
+        }
+      }
+    }
+    for (const end of world.endings || []) {
+      validateCondition(end.when, `endings.${end.id}.when`, 'world', end.id);
+    }
+
+    // 7c. Character lies referencing evidences
+    for (const c of world.characters || []) {
+      for (const lie of c.lies || []) {
+        for (const evId of lie.brokenByEvidenceIds) {
+          if (!evidenceById.has(evId)) {
+            push({
+              severity: 'error',
+              code: 'LIE_INVALID_EVIDENCE',
+              path: `characters.${c.id}.lies.${lie.id}`,
+              targetType: 'character',
+              targetId: c.id,
+              message: `角色 "${c.name}" 的谎言 "${lie.topic}" 引用了不存在的证物 "${evId}"。`,
+              suggestion: '请在 evidences 中补充对应证物定义。',
+            });
+          }
+        }
       }
     }
 

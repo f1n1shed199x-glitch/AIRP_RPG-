@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { WorldPack } from '@airp/schema';
 import { RuntimeSnapshot } from '@airp/engine';
-import { BookOpen, Eye, Lock, X } from 'lucide-react';
+import { BookOpen, Eye, History, Lock, X } from 'lucide-react';
 
 interface ChronicleModalProps {
   world: WorldPack;
   snapshot: RuntimeSnapshot;
   lockedToPlayerView: boolean;
+  onRollbackMilestone?: (snapshotId: string) => void;
   onClose: () => void;
 }
 
@@ -22,6 +23,7 @@ export const ChronicleModal: React.FC<ChronicleModalProps> = ({
   world,
   snapshot,
   lockedToPlayerView,
+  onRollbackMilestone,
   onClose,
 }) => {
   const [viewMode, setViewMode] = useState<'player' | 'god'>('player');
@@ -88,6 +90,28 @@ export const ChronicleModal: React.FC<ChronicleModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+          {/* Milestone Timeline Snapshots */}
+          {snapshot.milestones.length > 0 && (
+            <div>
+              <h3 className="mb-2.5 flex items-center gap-1.5 text-xs font-medium text-sky-300">
+                <History className="h-3.5 w-3.5" />
+                关键节点快照（一键回溯改命）
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                {snapshot.milestones.map((ms) => (
+                  <button
+                    key={ms.snapshotId}
+                    type="button"
+                    onClick={() => onRollbackMilestone?.(ms.snapshotId)}
+                    className="rounded-lg border border-sky-500/30 bg-sky-950/30 px-3 py-1.5 text-xs text-sky-100 transition hover:border-sky-400 hover:bg-sky-900/40"
+                  >
+                    {ms.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Active & Upcoming Events */}
           <div>
             <h3 className="mb-3 text-xs font-medium text-slate-400">

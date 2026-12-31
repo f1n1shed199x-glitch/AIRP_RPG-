@@ -1,4 +1,4 @@
-import { Anchor, Hotspot, UniversalMap, Warp } from '@airp/schema';
+import { AcousticZone, Anchor, Hotspot, UniversalMap, Warp } from '@airp/schema';
 
 export interface GridBlueprint {
   mapId: string;
@@ -17,6 +17,7 @@ export interface GridBlueprint {
   warps: Warp[];
   hotspots: Hotspot[];
   anchors: Anchor[];
+  acousticZones?: AcousticZone[];
 }
 
 export function buildUniversalMap(bp: GridBlueprint): UniversalMap {
@@ -102,5 +103,6 @@ export function buildUniversalMap(bp: GridBlueprint): UniversalMap {
     warps: bp.warps,
     hotspots: bp.hotspots,
     anchors: bp.anchors,
+    ...(bp.acousticZones ? { acousticZones: bp.acousticZones } : {}),
   };
 }

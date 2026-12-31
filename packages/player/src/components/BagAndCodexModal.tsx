@@ -1,13 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { WorldPack } from '@airp/schema';
 import { ProceduralAtlas, RuntimeSnapshot } from '@airp/engine';
-import { Backpack, BookMarked, Users, X } from 'lucide-react';
+import { Backpack, BookMarked, FileSearch, Users, X } from 'lucide-react';
 
 interface BagAndCodexModalProps {
   world: WorldPack;
   atlas: ProceduralAtlas;
   snapshot: RuntimeSnapshot;
-  initialTab: 'bag' | 'codex' | 'lore';
+  initialTab: 'bag' | 'evidence' | 'codex' | 'lore';
   onSelectHotbarItem: (itemId: string) => void;
   onClose: () => void;
 }
@@ -20,7 +20,7 @@ export const BagAndCodexModal: React.FC<BagAndCodexModalProps> = ({
   onSelectHotbarItem,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'bag' | 'codex' | 'lore'>(initialTab);
+  const [tab, setTab] = useState<'bag' | 'evidence' | 'codex' | 'lore'>(initialTab);
   const [selectedNpcId, setSelectedNpcId] = useState(world.characters[0]?.id || '');
 
   const ownedItems = useMemo(
@@ -45,6 +45,18 @@ export const BagAndCodexModal: React.FC<BagAndCodexModalProps> = ({
               <Backpack className="h-3.5 w-3.5" />
               随身行囊
             </button>
+            {(world.evidences?.length || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab('evidence')}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 transition ${
+                  tab === 'evidence' ? 'bg-slate-950 text-amber-300 font-medium' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <FileSearch className="h-3.5 w-3.5" />
+                证物袋 ({snapshot.playerEvidence.length})
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setTab('codex')}
@@ -117,6 +129,33 @@ export const BagAndCodexModal: React.FC<BagAndCodexModalProps> = ({
             </div>
           )}
 
+          {tab === 'evidence' && (
+            <div className="space-y-3">
+              {snapshot.playerEvidence.length === 0 ? (
+                <p className="text-sm text-slate-400">尚未搜集到任何证物或证词，请探索场景中的可疑热点。</p>
+              ) : (
+                (world.evidences || [])
+                  .filter((e) => snapshot.playerEvidence.includes(e.id))
+                  .map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="rounded-lg border border-amber-500/30 bg-slate-950/60 px-4 py-3"
+                    >
+                      <div className="flex items-center gap-2 text-sm font-medium text-amber-200">
+                        <span>{ev.icon}</span>
+                        <span>{ev.name}</span>
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                          {ev.kind === 'testimony' ? '证词' : '物证'}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-300">{ev.description}</p>
+                      <p className="mt-1 text-[11px] text-slate-400">{ev.detail}</p>
+                    </div>
+                  ))
+              )}
+            </div>
+          )}
+
           {tab === 'codex' && (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-[180px_1fr]">
               <div className="space-y-1.5">
@@ -155,7 +194,20 @@ export const BagAndCodexModal: React.FC<BagAndCodexModalProps> = ({
                       className="pixel-canvas h-16 w-16 rounded-lg border border-slate-700 bg-slate-950 shrink-0"
                     />
                     <div>
-                      <h3 className="text-base font-semibold text-white">{selectedNpc.name}</h3>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-base font-semibold text-white">{selectedNpc.name}</h3>
+                        {(snapshot.npcVitalStates[selectedNpc.id] || 'alive') !== 'alive' && (
+                          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">
+                            已遇害
+                          </span>
+                        )}
+                        {snapshot.npcArcStates[selectedNpc.id] && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            {selectedNpc.arcStages?.find((s) => s.id === snapshot.npcArcStates[selectedNpc.id].stageId)?.label}
+                            {snapshot.npcArcStates[selectedNpc.id].liminal ? '（动摇中）' : ''}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-amber-400">{selectedNpc.title}</p>
                       <p className="mt-1.5 text-xs leading-relaxed text-slate-300">{selectedNpc.bio}</p>
                     </div>

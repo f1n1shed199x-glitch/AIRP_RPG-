@@ -3,6 +3,7 @@ import {
   CharacterCard,
   DayRolloverReport,
   DeltaSettlement,
+  EndingDef,
   ItemDef,
   LLMConfig,
   PublishConfig,
@@ -14,7 +15,9 @@ import { DEFAULT_LLM_CONFIG, GameRuntimeEngine, RuntimeSnapshot } from '@airp/en
 import {
   Backpack,
   BookOpen,
+  Eye,
   FastForward,
+  History,
   Mail,
   Moon,
   Settings,
@@ -32,6 +35,7 @@ import {
   SaveSlotRecord,
 } from '../db/playerDb';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
+import { BackstageLensModal } from './BackstageLensModal';
 import { BagAndCodexModal } from './BagAndCodexModal';
 import { ChronicleModal } from './ChronicleModal';
 import { DaySummaryModal } from './DaySummaryModal';
@@ -56,7 +60,9 @@ type ActiveModal =
   | { kind: 'theater'; participants: CharacterCard[]; activeEvent?: TimelineEvent }
   | { kind: 'day_summary'; report: DayRolloverReport }
   | { kind: 'chronicle' }
-  | { kind: 'bag'; tab: 'bag' | 'codex' | 'lore' }
+  | { kind: 'backstage' }
+  | { kind: 'ending'; ending: EndingDef }
+  | { kind: 'bag'; tab: 'bag' | 'evidence' | 'codex' | 'lore' }
   | { kind: 'settings' };
 
 export const PlayerApp: React.FC<PlayerAppProps> = ({
@@ -72,6 +78,8 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
   const [snapshot, setSnapshot] = useState<RuntimeSnapshot | null>(null);
   const [modal, setModal] = useState<ActiveModal>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [backstageHint, setBackstageHint] = useState<string | null>(null);
+  const [omniscientUnlocked, setOmniscientUnlocked] = useState<boolean>(Boolean(embeddedInStudio));
   const [llmConfig, setLlmConfig] = useState<LLMConfig>(DEFAULT_LLM_CONFIG);
   const [saves, setSaves] = useState<SaveSlotRecord[]>([]);
   const [showIntro, setShowIntro] = useState(!embeddedInStudio && Boolean(publishConfig?.introText));
@@ -79,11 +87,18 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
 
   const isOnline = useOnlineStatus();
   const toastTimer = useRef<number | null>(null);
+  const hintTimer = useRef<number | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  };
+
+  const showBackstageHint = (title: string) => {
+    setBackstageHint(title);
+    if (hintTimer.current) window.clearTimeout(hintTimer.current);
+    hintTimer.current = window.setTimeout(() => setBackstageHint(null), 4600);
   };
 
   useEffect(() => {
@@ -96,6 +111,11 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
     const engine = new GameRuntimeEngine(worldPack, skinPack, {
       onSnapshot: (snap) => setSnapshot(snap),
       onToast: (msg) => showToast(msg),
+      onBackstageHint: (entry) => showBackstageHint(entry.title),
+      onEndingReached: (ending) => {
+        if (ending.unlockOmniscient) setOmniscientUnlocked(true);
+        setModal({ kind: 'ending', ending });
+      },
       onOpenRestConfirm: (title, text) => setModal({ kind: 'rest_confirm', title, text }),
       onOpenReadModal: (title, text) => setModal({ kind: 'read', title, text }),
       onOpenShop: (title, text, items) => setModal({ kind: 'shop', title, text, items }),
@@ -216,7 +236,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             </span>
             <span className="text-slate-600">·</span>
             <span className={`font-mono font-semibold tabular-nums whitespace-nowrap ${snapshot.isLateOrCurfew ? 'text-amber-400' : 'text-sky-300'}`}>
-              {snapshot.timeText}
+              {snapshot.clockMode === 'slot' ? `${snapshot.currentSlotLabel} (${snapshot.timeText})` : snapshot.timeText}
             </span>
             <span className="text-slate-400 whitespace-nowrap">{snapshot.weatherLabel}</span>
             {snapshot.isLateOrCurfew && (
@@ -224,27 +244,29 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             )}
 
             <div className="ml-1 flex items-center gap-1 border-l border-slate-800 pl-2">
-              {[1, 5].map((spd) => (
-                <button
-                  key={spd}
-                  type="button"
-                  onClick={() => engineRef.current?.setTimeScale(spd)}
-                  className={`rounded px-1.5 py-0.5 font-mono text-[11px] transition ${
-                    snapshot.timeScale === spd
-                      ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                  }`}
-                >
-                  {spd}×
-                </button>
-              ))}
+              {snapshot.clockMode !== 'slot' &&
+                [1, 5].map((spd) => (
+                  <button
+                    key={spd}
+                    type="button"
+                    onClick={() => engineRef.current?.setTimeScale(spd)}
+                    className={`rounded px-1.5 py-0.5 font-mono text-[11px] transition ${
+                      snapshot.timeScale === spd
+                        ? 'bg-amber-500 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                    }`}
+                  >
+                    {spd}×
+                  </button>
+                ))}
               <button
                 type="button"
                 onClick={() => engineRef.current?.jumpToNextTimeSlot()}
-                title="快进至下一时段"
-                className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
+                title="推进至下一时段"
+                className="flex items-center gap-1 rounded bg-slate-800 px-2 py-0.5 text-[11px] text-amber-200 hover:bg-slate-700 whitespace-nowrap"
               >
-                <FastForward className="h-3.5 w-3.5" />
+                <FastForward className="h-3 w-3" />
+                {snapshot.clockMode === 'slot' ? '下一时段' : ''}
               </button>
             </div>
           </div>
@@ -268,11 +290,25 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             <div className="flex items-center gap-1 rounded-lg border border-slate-800/90 bg-slate-950/82 p-1 backdrop-blur-md">
               <button
                 type="button"
+                onClick={() => setModal({ kind: 'backstage' })}
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-amber-200 hover:bg-slate-800 whitespace-nowrap"
+                title="幕后窥镜 / 上帝视角"
+              >
+                <Eye className="h-3.5 w-3.5 text-amber-400" />
+                <span className="hidden md:inline">窥镜</span>
+                {snapshot.backstageFeed.length > 0 && (
+                  <span className="font-mono text-[10px] font-semibold text-amber-400">
+                    ({snapshot.backstageFeed.length})
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => setModal({ kind: 'chronicle' })}
                 className="flex items-center gap-1 rounded-md px-2 py-1 text-xs text-slate-200 hover:bg-slate-800 whitespace-nowrap"
-                title="大事件年表与编年史"
+                title="大事件年表与里程碑回溯"
               >
-                <BookOpen className="h-3.5 w-3.5 text-amber-400" />
+                <BookOpen className="h-3.5 w-3.5 text-sky-400" />
                 <span className="hidden md:inline">年表</span>
                 {snapshot.activeEvents.length > 0 && (
                   <span className="font-mono text-[11px] font-semibold text-amber-400">({snapshot.activeEvents.length})</span>
@@ -355,6 +391,21 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
         <div className="pointer-events-none absolute bottom-28 left-1/2 z-30 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900/95 px-4 py-2 text-xs font-medium text-slate-100 shadow-xl">
           {toast}
         </div>
+      )}
+
+      {/* Subtle Backstage Hint Pill (click to open Backstage Lens) */}
+      {backstageHint && modal === null && (
+        <button
+          type="button"
+          onClick={() => {
+            setBackstageHint(null);
+            setModal({ kind: 'backstage' });
+          }}
+          className="pointer-events-auto absolute right-4 bottom-24 z-30 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-slate-950/92 px-3.5 py-2 text-xs text-amber-200 shadow-xl backdrop-blur-md transition hover:border-amber-400"
+        >
+          <Eye className="h-3.5 w-3.5 text-amber-400" />
+          <span>{backstageHint} · 点击窥镜</span>
+        </button>
       )}
 
       {/* Adaptive Virtual Touch Controls */}
@@ -612,8 +663,62 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
           onGiftItem={(npcId, itemId) =>
             engineRef.current?.giftItemToNpc(npcId, itemId) || { ok: false, reaction: '', delta: 0 }
           }
+          onLieBroken={(npcId, lieId, flag) => engineRef.current?.recordLieBroken(npcId, lieId, flag)}
           onComplete={handleCloseTheater}
         />
+      )}
+
+      {modal?.kind === 'backstage' && snapshot && (
+        <BackstageLensModal
+          world={worldPack}
+          snapshot={snapshot}
+          allowOmniscient={omniscientUnlocked || !lockedChronicle}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.kind === 'ending' && snapshot && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-slate-950/88 p-6 backdrop-blur-md">
+          <div className="w-full max-w-lg rounded-xl border border-amber-500/40 bg-slate-900 p-7 text-center shadow-2xl">
+            <p className="text-xs font-medium text-amber-400">结局达成 · 第 {snapshot.day} 日</p>
+            <h2 className="mt-2 text-2xl font-bold text-white">{modal.ending.title}</h2>
+            <p className="mt-1.5 text-xs text-slate-300">{modal.ending.subtitle}</p>
+            <p className="mt-4 rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-left text-sm leading-relaxed text-slate-200">
+              {modal.ending.epilogue}
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setModal({ kind: 'backstage' })}
+                className="flex items-center gap-1.5 rounded-lg bg-amber-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                开启《命运之书》上帝复盘
+              </button>
+              {snapshot.milestones.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const last = snapshot.milestones[snapshot.milestones.length - 1];
+                    engineRef.current?.rollbackToMilestone(last.snapshotId);
+                    setModal(null);
+                  }}
+                  className="flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-950/40 px-4 py-2 text-xs text-sky-200 hover:bg-sky-900/50"
+                >
+                  <History className="h-3.5 w-3.5" />
+                  回溯至最近快照改命
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setModal(null)}
+                className="rounded-lg border border-slate-700 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                返回画面
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {modal?.kind === 'day_summary' && (
@@ -625,6 +730,10 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
           world={worldPack}
           snapshot={snapshot}
           lockedToPlayerView={lockedChronicle}
+          onRollbackMilestone={(snapshotId) => {
+            engineRef.current?.rollbackToMilestone(snapshotId);
+            setModal(null);
+          }}
           onClose={() => setModal(null)}
         />
       )}

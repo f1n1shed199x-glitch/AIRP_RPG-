@@ -1,23 +1,31 @@
 import {
+  ArcRuntimeState,
+  BackstageEntry,
   CharacterCard,
   ChronicleEntry,
   DayRolloverReport,
   DeltaSettlement,
+  EndingDef,
   Facing,
   GameSaveState,
   Hotspot,
   ItemDef,
   MailMessage,
+  MemoryRecord,
+  MilestoneSnapshot,
+  OffscreenSceneSummary,
   ParticleRecipe,
   SkinPack,
   TimelineEvent,
   TimelineEventStatus,
   UniversalMap,
+  VitalState,
   WorldPack,
 } from '@airp/schema';
 import { CanvasRenderer } from './CanvasRenderer';
 import { ConditionContext, evaluateCondition } from './ConditionEvaluator';
 import { MapNavigationCore } from './MapNavigationCore';
+import { NarrativeKernel } from './NarrativeKernel';
 import { LiveNpcAgent, PrimitiveBehaviorEngine } from './PrimitiveBehaviorEngine';
 
 export interface NearbyInteractable {
@@ -42,16 +50,27 @@ export interface RuntimeSnapshot {
   lateLabel: string;
   timeScale: number;
   paused: boolean;
+  clockMode: 'realtime' | 'slot';
+  currentSlotLabel: string;
   weatherTag: string;
   weatherLabel: string;
   resources: Record<string, number>;
   inventory: Record<string, number>;
   selectedHotbarIndex: number;
   storyFlags: Record<string, boolean>;
+  playerEvidence: string[];
+  npcVitalStates: Record<string, VitalState>;
+  npcArcStates: Record<string, ArcRuntimeState>;
+  brokenLieIds: string[];
   npcAffinity: Record<string, number>;
   npcPsych: Record<string, Record<string, number>>;
   npcMemories: Record<string, string[]>;
   npcRumors: Record<string, string[]>;
+  backstageFeed: BackstageEntry[];
+  nightWhispers: string[];
+  milestones: MilestoneSnapshot[];
+  activeEnding: EndingDef | null;
+  latestBackstageToast: string | null;
   globalWorldBookAdditions: string[];
   eventStatuses: Record<string, TimelineEventStatus>;
   eventSummaries: Record<string, string>;
@@ -67,6 +86,8 @@ export interface RuntimeSnapshot {
 export interface RuntimeCallbacks {
   onSnapshot?: (snap: RuntimeSnapshot) => void;
   onToast?: (msg: string) => void;
+  onBackstageHint?: (entry: BackstageEntry) => void;
+  onEndingReached?: (ending: EndingDef) => void;
   onOpenRestConfirm?: (hotspotTitle: string, text: string) => void;
   onOpenShop?: (title: string, text: string, items: ItemDef[]) => void;
   onOpenReadModal?: (title: string, text: string) => void;
@@ -124,6 +145,21 @@ export class GameRuntimeEngine {
   private chronicle: ChronicleEntry[] = [];
   private mailbox: MailMessage[] = [];
   private pendingMail: Omit<MailMessage, 'id' | 'dayDelivered' | 'read' | 'claimed'>[] = [];
+  private branchId = 'main';
+  private runtimeEpoch = 1;
+  private playerEvidence: string[] = [];
+  private npcVitalStates: Record<string, VitalState> = {};
+  private npcArcStates: Record<string, ArcRuntimeState> = {};
+  private memoryRecords: MemoryRecord[] = [];
+  private brokenLieIds = new Set<string>();
+  private secretKnowers: Record<string, Array<{ npcId: string; generation: number; text: string }>> = {};
+  private backstageFeed: BackstageEntry[] = [];
+  private nightWhispers: string[] = [];
+  private milestones: MilestoneSnapshot[] = [];
+  private activeEndingId: string | undefined = undefined;
+  private overheardCache: OffscreenSceneSummary[] = [];
+  private latestBackstageToast: string | null = null;
+  private lastEncounterSlotKey = '';
 
   constructor(world: WorldPack, skin: SkinPack, callbacks: RuntimeCallbacks = {}) {
     this.world = world;
@@ -168,13 +204,43 @@ export class GameRuntimeEngine {
     this.npcPsych = {};
     this.npcMemories = {};
     this.npcRumors = {};
+    this.npcVitalStates = {};
+    this.npcArcStates = {};
     for (const c of this.world.characters) {
       this.npcAffinity[c.id] = c.initialAffinity;
       this.npcPsych[c.id] = {};
       for (const ax of c.psychAxes) this.npcPsych[c.id][ax.id] = ax.initial;
       this.npcMemories[c.id] = [];
       this.npcRumors[c.id] = [];
+      this.npcVitalStates[c.id] = c.initialVitalState ?? 'alive';
+      if (c.arcStages && c.arcStages.length > 0) {
+        this.npcArcStates[c.id] = {
+          stageId: c.arcStages[0].id,
+          inertiaNotes: [c.arcStages[0].inertiaNote],
+        };
+      }
     }
+
+    this.branchId = 'main';
+    this.runtimeEpoch += 1;
+    this.playerEvidence = [];
+    this.memoryRecords = [];
+    this.brokenLieIds = new Set();
+    this.secretKnowers = {};
+    for (const sec of this.world.secrets || []) {
+      this.secretKnowers[sec.id] = sec.initialKnowerIds.map((npcId) => ({
+        npcId,
+        generation: 1,
+        text: sec.fact,
+      }));
+    }
+    this.backstageFeed = [];
+    this.nightWhispers = [];
+    this.milestones = [];
+    this.activeEndingId = undefined;
+    this.overheardCache = [];
+    this.latestBackstageToast = null;
+    this.lastEncounterSlotKey = '';
 
     this.globalWorldBookAdditions = [];
     this.eventStatuses = {};
@@ -199,6 +265,8 @@ export class GameRuntimeEngine {
     this.syncTimelineStagesForCurrentDay();
     this.behavior.initFromWorld(this.world, this.getConditionContext(), this.getActiveEvents());
     this.evaluateTriggers();
+    this.evaluateSecretPropagation();
+    this.captureMilestone(`第 ${this.day} 日 · ${this.getCurrentSlotLabel()}（开局）`);
     this.emitSnapshot();
   }
 
@@ -246,14 +314,59 @@ export class GameRuntimeEngine {
     this.virtualAxis = { x, y };
   }
 
+  public getCurrentSlotLabel(): string {
+    const slots = this.world.calendar.timeSlots;
+    if (!slots || slots.length === 0) return this.formatHour(this.hour);
+    let current = slots[0];
+    for (const s of slots) {
+      if (this.hour >= s.hour - 0.05) current = s;
+    }
+    return current.label;
+  }
+
+  public advanceTo(targetHour: number, cause: 'slot' | 'realtime' | 'manual' = 'slot') {
+    const clamped = Math.min(this.world.calendar.forceRolloverHour, targetHour);
+    this.hour = clamped;
+
+    // Evaluate offscreen encounter & rumor spread once per slot window
+    const slotKey = `${this.day}_${this.getCurrentSlotLabel()}`;
+    if (slotKey !== this.lastEncounterSlotKey) {
+      this.lastEncounterSlotKey = slotKey;
+      this.simulateOffscreenSlotEncounters();
+    }
+
+    const timelineNotes = this.syncTimelineStagesForCurrentDay();
+    for (const n of timelineNotes) {
+      this.callbacks.onToast?.(n);
+    }
+    this.evaluateTriggers();
+    this.evaluateSecretPropagation();
+    this.evaluateArcProgress();
+    this.behavior.initFromWorld(this.world, this.getConditionContext(), this.getActiveEvents());
+    this.evaluateEndings();
+    this.emitSnapshot();
+
+    if (cause === 'slot') {
+      this.callbacks.onToast?.(`时段推进至 · 第 ${this.day} 日 ${this.getCurrentSlotLabel()}`);
+    }
+  }
+
   public jumpToNextTimeSlot() {
+    const configured = this.world.calendar.timeSlots;
+    if (configured && configured.length > 0) {
+      const nextSlot = configured.find((s) => s.hour > this.hour + 0.15);
+      if (nextSlot && nextSlot.hour < this.world.calendar.forceRolloverHour) {
+        this.advanceTo(nextSlot.hour, 'slot');
+        return;
+      }
+      this.executeDayRollover('hud_sleep');
+      return;
+    }
+
     const slots = [9, 13, 17, this.world.calendar.lateOrCurfewHour, this.world.calendar.forceRolloverHour - 0.1];
     const next = slots.find((h) => h > this.hour + 0.15);
     if (next !== undefined && next < this.world.calendar.forceRolloverHour) {
-      this.hour = next;
-      this.evaluateTriggers();
-      this.emitSnapshot();
-      this.callbacks.onToast?.(`时间推进至 ${this.formatHour(this.hour)}`);
+      this.advanceTo(next, 'manual');
     } else {
       this.executeDayRollover('hud_sleep');
     }
@@ -273,6 +386,10 @@ export class GameRuntimeEngine {
   }
 
   public getConditionContext(): ConditionContext {
+    const arcStageMap: Record<string, string> = {};
+    for (const [id, st] of Object.entries(this.npcArcStates)) {
+      arcStageMap[id] = st.stageId;
+    }
     return {
       day: this.day,
       hour: this.hour,
@@ -282,7 +399,264 @@ export class GameRuntimeEngine {
       inventory: this.inventory,
       storyFlags: this.storyFlags,
       npcAffinity: this.npcAffinity,
+      playerEvidence: this.playerEvidence,
+      npcVitalStates: this.npcVitalStates,
+      npcArcStates: arcStageMap,
     };
+  }
+
+  public grantEvidence(evidenceId: string, sourceLabel?: string) {
+    if (this.playerEvidence.includes(evidenceId)) return;
+    const def = this.world.evidences?.find((e) => e.id === evidenceId);
+    if (!def) return;
+    this.playerEvidence.push(evidenceId);
+    this.callbacks.onToast?.(`获得${def.kind === 'testimony' ? '证词' : '证物'}：【${def.name}】`);
+    this.pushBackstage({
+      kind: 'offscreen_social',
+      title: `线索入手 · ${def.name}`,
+      detail: sourceLabel || def.description,
+      actorIds: def.relatedNpcIds || [],
+      spoilerLevel: 'observed',
+      mapId: this.player.mapId,
+    });
+    this.evaluateArcProgress();
+    this.evaluateTriggers();
+    this.emitSnapshot();
+  }
+
+  public recordLieBroken(npcId: string, lieId: string, setFlagOnBreak?: string) {
+    this.brokenLieIds.add(lieId);
+    if (setFlagOnBreak) {
+      this.storyFlags[setFlagOnBreak] = true;
+    }
+    const npc = this.world.characters.find((c) => c.id === npcId);
+    const lie = npc?.lies?.find((l) => l.id === lieId);
+    this.pushBackstage({
+      kind: 'contradiction',
+      title: `证词破防 · ${npc?.name || npcId}`,
+      detail: `${npc?.name || npcId}关于「${lie?.topic || '关键事实'}」的说辞被证物当场击穿！`,
+      omniscientDetail: lie ? `原定谎言“${lie.coverStory}”已彻底失效。` : undefined,
+      actorIds: [npcId],
+      spoilerLevel: 'inferred',
+      mapId: this.player.mapId,
+    });
+    this.evaluateArcProgress();
+    this.evaluateTriggers();
+    this.evaluateEndings();
+    this.emitSnapshot();
+  }
+
+  public pushBackstage(entry: Omit<BackstageEntry, 'id' | 'branchId' | 'day' | 'hour'>) {
+    const full: BackstageEntry = {
+      ...entry,
+      id: `bs_${this.day}_${Math.floor(this.hour)}_${this.backstageFeed.length + 1}_${Math.random().toString(36).slice(2, 5)}`,
+      branchId: this.branchId,
+      day: this.day,
+      hour: this.hour,
+    };
+    this.backstageFeed.unshift(full);
+    if (this.backstageFeed.length > 60) this.backstageFeed.length = 60;
+    this.latestBackstageToast = full.title;
+    this.callbacks.onBackstageHint?.(full);
+  }
+
+  public captureMilestone(label: string): MilestoneSnapshot {
+    const snapshot: MilestoneSnapshot = {
+      snapshotId: `ms_${Date.now().toString(36)}_${this.milestones.length + 1}`,
+      label,
+      day: this.day,
+      hour: this.hour,
+      branchId: this.branchId,
+      createdAt: new Date().toISOString(),
+      state: this.exportSaveState(`milestone_${this.milestones.length + 1}`),
+    };
+    this.milestones.push(snapshot);
+    if (this.milestones.length > 16) this.milestones.shift();
+    return snapshot;
+  }
+
+  public rollbackToMilestone(snapshotId: string): boolean {
+    const target = this.milestones.find((m) => m.snapshotId === snapshotId);
+    if (!target) return false;
+    const savedMilestones = [...this.milestones];
+    const clonedState = JSON.parse(JSON.stringify(target.state)) as GameSaveState;
+    this.runtimeEpoch += 1;
+    const nextBranch = `branch_${this.runtimeEpoch}`;
+    this.loadSaveState(clonedState);
+    this.branchId = nextBranch;
+    this.milestones = savedMilestones;
+    this.activeEndingId = undefined;
+    this.paused = false;
+    this.callbacks.onToast?.(`已回溯至「${target.label}」（新时间分支：${nextBranch}）`);
+    this.emitSnapshot();
+    return true;
+  }
+
+  public getOverheardSummaryForMap(mapId: string): OffscreenSceneSummary | undefined {
+    return this.overheardCache.find((s) => s.mapId === mapId && s.day === this.day);
+  }
+
+  public evaluateEndings(): EndingDef | null {
+    const defs = [...(this.world.endings || [])].sort((a, b) => b.priority - a.priority);
+    if (defs.length === 0) return null;
+    const ctx = this.getConditionContext();
+    const matched = defs.find((e) => e.when && evaluateCondition(e.when, ctx));
+    if (matched && this.activeEndingId !== matched.id) {
+      this.activeEndingId = matched.id;
+      this.setPaused(true);
+      this.callbacks.onEndingReached?.(matched);
+      this.emitSnapshot();
+      return matched;
+    }
+    return this.world.endings?.find((e) => e.id === this.activeEndingId) || null;
+  }
+
+  private simulateOffscreenSlotEncounters() {
+    const active = this.getActiveEvents();
+    const encounters = this.behavior.findSameMapEncounters(
+      this.world,
+      this.getConditionContext(),
+      active,
+      this.npcVitalStates
+    );
+    for (const enc of encounters) {
+      if (enc.mapId === this.player.mapId) continue;
+      const chars = enc.npcIds
+        .map((id) => this.world.characters.find((c) => c.id === id))
+        .filter((c): c is CharacterCard => Boolean(c));
+      if (chars.length < 2) continue;
+      const hasImportant = chars.some((c) => c.role === 'core' || c.role === 'major');
+      if (!hasImportant) continue;
+
+      const mapName = this.world.maps.find((m) => m.mapId === enc.mapId)?.displayName || enc.mapId;
+      const summary: OffscreenSceneSummary = {
+        id: `off_${this.day}_${Math.floor(this.hour)}_${enc.mapId}`,
+        day: this.day,
+        hour: this.hour,
+        mapId: enc.mapId,
+        participantIds: chars.slice(0, 2).map((c) => c.id),
+        summary: `${chars[0].name}与${chars[1].name}在「${mapName}」短暂会面，低声争辩着眼下的疑云。`,
+        dialogueSeed: `${chars[0].name}似乎想确认${chars[1].name}今晚的行踪。`,
+      };
+      this.overheardCache.unshift(summary);
+      if (this.overheardCache.length > 20) this.overheardCache.length = 20;
+
+      this.pushBackstage({
+        kind: 'offscreen_social',
+        title: `离屏暗流 · ${mapName}`,
+        detail: `${chars[0].name}与${chars[1].name}私下碰过面。`,
+        omniscientDetail: summary.summary,
+        actorIds: summary.participantIds,
+        spoilerLevel: 'inferred',
+        mapId: enc.mapId,
+      });
+    }
+  }
+
+  private evaluateSecretPropagation() {
+    const secrets = this.world.secrets || [];
+    if (secrets.length === 0) return;
+    const aliveChars = this.world.characters.filter(
+      (c) => (this.npcVitalStates[c.id] ?? 'alive') === 'alive'
+    );
+    if (aliveChars.length === 0) return;
+
+    for (const sec of secrets) {
+      const flagReady = !sec.triggerFlags?.length || sec.triggerFlags.some((f) => this.storyFlags[f]);
+      if (!flagReady) continue;
+
+      const knowers = this.secretKnowers[sec.id] || [];
+      const knowerSet = new Set(knowers.map((k) => k.npcId));
+      const hasLoudmouth = aliveChars.some(
+        (c) => knowerSet.has(c.id) && (c.socialOpenness ?? 40) >= 85
+      );
+      const ratio = knowerSet.size / aliveChars.length;
+      const threshold = sec.viralThresholdRatio ?? 0.3;
+
+      if (hasLoudmouth || ratio >= threshold) {
+        let spreadCount = 0;
+        for (const c of aliveChars) {
+          if (knowerSet.has(c.id)) continue;
+          if ((c.socialOpenness ?? 40) < 20) continue; // Extremely reclusive NPCs resist gossip
+          const gen = hasLoudmouth ? 3 : 2;
+          const text = gen === 3 ? sec.distortedGen3 : sec.distortedGen2;
+          knowers.push({ npcId: c.id, generation: gen, text });
+          this.npcRumors[c.id] = [...(this.npcRumors[c.id] || []), text].slice(-8);
+          this.memoryRecords.push({
+            id: `mem_${Date.now().toString(36)}_${spreadCount}`,
+            ownerId: c.id,
+            day: this.day,
+            hour: this.hour,
+            rawFact: sec.fact,
+            interpretation: text,
+            sourceKind: 'rumor',
+            generation: gen,
+          });
+          spreadCount++;
+        }
+        this.secretKnowers[sec.id] = knowers;
+        if (spreadCount > 0) {
+          this.pushBackstage({
+            kind: 'rumor_spread',
+            title: '三人成虎 · 流言引爆',
+            detail: `一则走样的传闻迅速在庄园里传开了：“${sec.distortedGen3}”`,
+            omniscientDetail: `原始事实：${sec.fact}（因触及高社交节点或传播阈值，已变形写入 ${spreadCount} 名角色记忆）`,
+            actorIds: aliveChars.filter((c) => (c.socialOpenness ?? 40) >= 85).map((c) => c.id),
+            spoilerLevel: 'inferred',
+          });
+          this.nightWhispers.unshift(`传闻发酵：不知是谁先起了头，“${sec.distortedGen3}”悄悄挂在了众人嘴边。`);
+        }
+      }
+    }
+  }
+
+  private evaluateArcProgress() {
+    const ctx = this.getConditionContext();
+    for (const char of this.world.characters) {
+      const stages = char.arcStages;
+      if (!stages || stages.length < 2) continue;
+      const runtime = this.npcArcStates[char.id] || {
+        stageId: stages[0].id,
+        inertiaNotes: [stages[0].inertiaNote],
+      };
+      const curIdx = stages.findIndex((s) => s.id === runtime.stageId);
+      const nextStage = stages[curIdx + 1];
+      if (!nextStage) continue;
+
+      const entered = evaluateCondition(nextStage.enterWhen, ctx);
+      const catalystMet = !nextStage.catalystFlag || Boolean(this.storyFlags[nextStage.catalystFlag]);
+
+      if (entered && catalystMet) {
+        runtime.stageId = nextStage.id;
+        runtime.liminal = undefined;
+        runtime.inertiaNotes = [nextStage.inertiaNote];
+        this.npcArcStates[char.id] = runtime;
+        this.pushBackstage({
+          kind: 'arc_shift',
+          title: `弧光蜕变 · ${char.name} →「${nextStage.label}」`,
+          detail: nextStage.transitionText,
+          omniscientDetail: `旧习惯残余已保留：${nextStage.inertiaNote}`,
+          actorIds: [char.id],
+          spoilerLevel: 'observed',
+        });
+        this.callbacks.onToast?.(`人物蜕变：${char.name}进入「${nextStage.label}」`);
+      } else if (entered && !catalystMet && !runtime.liminal) {
+        runtime.liminal = {
+          fromStageId: stages[curIdx].id,
+          toStageId: nextStage.id,
+          sinceDay: this.day,
+          catalystHint: `旧立场开始动摇，尚缺关键催化事件`,
+        };
+        this.npcArcStates[char.id] = runtime;
+        this.pushBackstage({
+          kind: 'arc_shift',
+          title: `动摇缓冲 · ${char.name}`,
+          detail: `${char.name}嘴上仍维持旧姿态，但内心立场已出现明显裂痕。`,
+          actorIds: [char.id],
+          spoilerLevel: 'inferred',
+        });
+      }
+    }
   }
 
   public getActiveEvents(): TimelineEvent[] {
@@ -347,7 +721,7 @@ export class GameRuntimeEngine {
         skin: this.skin,
         map: this.getCurrentMap(),
         player: this.player,
-        npcs: this.behavior.getAgentsInMap(this.player.mapId),
+        npcs: this.behavior.getAgentsInMap(this.player.mapId, this.npcVitalStates),
         statefulTileStages: this.statefulTileStages,
         hour: this.hour,
         weatherTag: this.weatherTag,
@@ -361,13 +735,16 @@ export class GameRuntimeEngine {
   };
 
   private tickSimulation(dt: number) {
-    // 1. Advance continuous world clock (default: 1 game hour = realMinutesPerGameHour * 60s)
-    const hoursPerRealSec = 1 / Math.max(10, this.world.calendar.realMinutesPerGameHour * 60);
-    this.hour += dt * hoursPerRealSec * this.timeScale;
+    // 1. Advance continuous world clock only in realtime mode (slot mode freezes clock during exploration & chat)
+    const isSlotMode = this.world.calendar.clockMode === 'slot';
+    if (!isSlotMode) {
+      const hoursPerRealSec = 1 / Math.max(10, this.world.calendar.realMinutesPerGameHour * 60);
+      this.hour += dt * hoursPerRealSec * this.timeScale;
 
-    if (this.hour >= this.world.calendar.forceRolloverHour) {
-      this.executeDayRollover('force_rollover');
-      return;
+      if (this.hour >= this.world.calendar.forceRolloverHour) {
+        this.executeDayRollover('force_rollover');
+        return;
+      }
     }
 
     // 2. Player movement (keyboard + virtual joystick)
@@ -466,8 +843,8 @@ export class GameRuntimeEngine {
   public findNearbyInteractable(): NearbyInteractable | null {
     const map = this.getCurrentMap();
 
-    // 1. Nearby NPC in same mapId
-    const npcs = this.behavior.getAgentsInMap(map.mapId);
+    // 1. Nearby NPC in same mapId (alive only)
+    const npcs = this.behavior.getAgentsInMap(map.mapId, this.npcVitalStates);
     let nearestNpc: LiveNpcAgent | null = null;
     let bestNpcDist = 1.7;
     for (const a of npcs) {
@@ -518,6 +895,18 @@ export class GameRuntimeEngine {
       }
     }
 
+    // 4. Nearby Interact-triggered Warp (Bugfix: previously never returned)
+    for (const w of map.warps) {
+      if (w.trigger !== 'interact') continue;
+      const cx = w.x + w.width / 2;
+      const cy = w.y + w.height / 2;
+      const dist = Math.hypot(cx - this.player.x, cy - this.player.y);
+      const facingMatch = tx >= w.x && tx < w.x + w.width && ty >= w.y && ty < w.y + w.height;
+      if (facingMatch || dist <= 1.6) {
+        return { kind: 'warp', id: w.id, label: w.label || '进入', sublabel: '切换场景' };
+      }
+    }
+
     return null;
   }
 
@@ -539,7 +928,7 @@ export class GameRuntimeEngine {
       if (!card) return;
       // Gather all nearby NPCs within 3.5 tiles for potential multi-NPC Mode B theater
       const nearbyOthers = this.behavior
-        .getAgentsInMap(this.player.mapId)
+        .getAgentsInMap(this.player.mapId, this.npcVitalStates)
         .filter((a) => a.id !== card.id && Math.hypot(a.x - this.player.x, a.y - this.player.y) <= 3.5)
         .map((a) => this.world.characters.find((c) => c.id === a.id))
         .filter((c): c is CharacterCard => Boolean(c));
@@ -547,6 +936,11 @@ export class GameRuntimeEngine {
       const activeEv = this.getActiveEvents().find((ev) => ev.locationMapId === this.player.mapId);
       this.setPaused(true);
       this.callbacks.onOpenTheater?.([card, ...nearbyOthers.slice(0, 2)], activeEv);
+      return;
+    }
+
+    if (target.kind === 'warp') {
+      this.tryWarp(target.id);
       return;
     }
 
@@ -763,12 +1157,17 @@ export class GameRuntimeEngine {
         if (eff.grantItems) {
           for (const g of eff.grantItems) this.inventory[g.id] = (this.inventory[g.id] ?? 0) + g.qty;
         }
+        if (eff.grantEvidenceIds) {
+          for (const evId of eff.grantEvidenceIds) this.grantEvidence(evId, eff.text || eff.title);
+        }
         if (eff.resourceDeltas) this.applyResourceDeltas(eff.resourceDeltas);
         if (eff.setFlags) Object.assign(this.storyFlags, eff.setFlags);
         if (eff.appendWorldBook && !this.globalWorldBookAdditions.includes(eff.appendWorldBook)) {
           this.globalWorldBookAdditions.push(eff.appendWorldBook);
         }
+        this.evaluateArcProgress();
         this.evaluateTriggers();
+        this.evaluateEndings();
         this.emitSnapshot();
         this.callbacks.onToast?.(eff.text || eff.title);
         break;
@@ -804,6 +1203,9 @@ export class GameRuntimeEngine {
     if (npc.giftPreferences.loved.includes(itemId)) {
       delta = Math.max(14, delta + 6);
       reaction = `${npc.name}眼前一亮：“竟然是${item.name}！你真是太懂我了！”（好感 +${delta}）`;
+    } else if (npc.giftPreferences.liked.includes(itemId)) {
+      delta = Math.max(9, delta + 3);
+      reaction = `${npc.name}露出满意的神色：“${item.name}很合我心意，多谢。”（好感 +${delta}）`;
     } else if (npc.giftPreferences.disliked.includes(itemId)) {
       delta = -4;
       reaction = `${npc.name}礼貌地皱了皱眉：“谢谢，不过我对${item.name}实在不算偏爱。”（好感 ${delta}）`;
@@ -813,6 +1215,7 @@ export class GameRuntimeEngine {
 
     this.npcAffinity[npcId] = Math.max(-100, Math.min(100, (this.npcAffinity[npcId] ?? npc.initialAffinity) + delta));
     this.npcMemories[npcId] = [...(this.npcMemories[npcId] || []), `第${this.day}日收到了玩家赠送的${item.name}。`].slice(-12);
+    this.evaluateArcProgress();
     this.emitSnapshot();
     this.callbacks.onToast?.(reaction);
     return { ok: true, reaction, delta };
@@ -837,7 +1240,30 @@ export class GameRuntimeEngine {
 
   public applyDeltaSettlement(delta: DeltaSettlement, resolvedEventId?: string) {
     for (const m of delta.memories) {
-      this.npcMemories[m.npcId] = [...(this.npcMemories[m.npcId] || []), m.text].slice(-14);
+      const npc = this.world.characters.find((c) => c.id === m.npcId);
+      const biased = npc ? NarrativeKernel.generateBiasedMemory(npc, m.text, this.day) : { interpretation: m.text };
+      this.npcMemories[m.npcId] = [...(this.npcMemories[m.npcId] || []), biased.interpretation].slice(-14);
+      this.memoryRecords.push({
+        id: `mem_${Date.now().toString(36)}_${this.memoryRecords.length + 1}`,
+        ownerId: m.npcId,
+        day: this.day,
+        hour: this.hour,
+        rawFact: m.text,
+        interpretation: biased.interpretation,
+        sourceKind: 'witnessed',
+        biasTag: biased.biasTag,
+      });
+      if (biased.biasTag) {
+        this.pushBackstage({
+          kind: 'bias_memory',
+          title: `偏见记忆 · ${npc?.name || m.npcId}`,
+          detail: biased.interpretation,
+          omniscientDetail: `客观事实：${m.text}（触发滤镜：${biased.biasTag}）`,
+          actorIds: [m.npcId],
+          spoilerLevel: 'inferred',
+          mapId: this.player.mapId,
+        });
+      }
     }
     for (const [npcId, val] of Object.entries(delta.relationDeltas)) {
       this.npcAffinity[npcId] = Math.max(-100, Math.min(100, (this.npcAffinity[npcId] ?? 0) + val));
@@ -854,27 +1280,74 @@ export class GameRuntimeEngine {
     if (resolvedEventId) {
       const ev = this.world.timelineEvents.find((e) => e.id === resolvedEventId);
       if (ev && this.eventStatuses[ev.id] === 'active') {
-        this.eventStatuses[ev.id] = 'resolved';
-        this.eventSummaries[ev.id] = delta.summary;
-        const cal = this.getCalendarInfo(this.day);
-        this.chronicle.unshift({
-          id: `chr_${ev.id}_${this.day}`,
-          eventId: ev.id,
-          day: this.day,
-          cycleName: cal.cycleName,
-          title: ev.title,
-          summary: delta.summary,
-          outcome: 'resolved',
-        });
-        const entry = ev.defaultAftermath.worldBookEntry;
-        if (entry && !this.globalWorldBookAdditions.includes(entry)) {
-          this.globalWorldBookAdditions.push(entry);
-        }
+        const outcomeResult = this.applyTimelineOutcome(ev, 'resolved', delta.summary);
+        void outcomeResult;
       }
     }
 
+    this.evaluateArcProgress();
+    this.evaluateSecretPropagation();
     this.evaluateTriggers();
+    this.evaluateEndings();
     this.emitSnapshot();
+  }
+
+  private applyTimelineOutcome(
+    ev: TimelineEvent,
+    status: 'resolved' | 'altered',
+    overrideSummary?: string
+  ): string {
+    const ctx = this.getConditionContext();
+    const outcomes = [...(ev.outcomes || [])].sort((a, b) => b.priority - a.priority);
+    const matched = outcomes.find((o) => !o.when || evaluateCondition(o.when, ctx));
+
+    const summary = overrideSummary || matched?.summary || ev.defaultAftermath.summary;
+    const worldEntry = matched?.worldBookEntry || ev.defaultAftermath.worldBookEntry;
+
+    if (matched) {
+      if (matched.setFlags) Object.assign(this.storyFlags, matched.setFlags);
+      if (matched.resourceDeltas) this.applyResourceDeltas(matched.resourceDeltas);
+      if (matched.grantEvidenceIds) {
+        for (const evId of matched.grantEvidenceIds) this.grantEvidence(evId, matched.summary);
+      }
+      if (matched.vitalChanges) {
+        for (const [npcId, state] of Object.entries(matched.vitalChanges)) {
+          this.npcVitalStates[npcId] = state;
+          const npcName = this.world.characters.find((c) => c.id === npcId)?.name || npcId;
+          if (state !== 'alive') {
+            this.pushBackstage({
+              kind: 'crime_shadow',
+              title: `异常变故 · ${npcName}`,
+              detail: `${npcName}在「${ev.title}」中失去行动能力或遇害（${matched.label}）。`,
+              omniscientDetail: matched.summary,
+              actorIds: [npcId],
+              spoilerLevel: 'observed',
+              mapId: ev.locationMapId,
+            });
+            this.nightWhispers.unshift(`夜色深处：${matched.summary}`);
+          }
+        }
+      }
+    } else if (ev.defaultAftermath.setFlags) {
+      Object.assign(this.storyFlags, ev.defaultAftermath.setFlags);
+    }
+
+    this.eventStatuses[ev.id] = status;
+    this.eventSummaries[ev.id] = summary;
+    const cal = this.getCalendarInfo(this.day);
+    this.chronicle.unshift({
+      id: `chr_${ev.id}_${this.day}`,
+      eventId: ev.id,
+      day: this.day,
+      cycleName: cal.cycleName,
+      title: ev.title,
+      summary: status === 'altered' ? `${summary}（你未亲临现场，世界自主推演了余波）` : summary,
+      outcome: status,
+    });
+    if (worldEntry && (ev.propagation !== 'private') && !this.globalWorldBookAdditions.includes(worldEntry)) {
+      this.globalWorldBookAdditions.push(worldEntry);
+    }
+    return summary;
   }
 
   /**
@@ -889,23 +1362,8 @@ export class GameRuntimeEngine {
     // Step 1: Auto-resolve any unplayed active events from today (world autonomous evolution)
     for (const ev of this.world.timelineEvents) {
       if (this.eventStatuses[ev.id] === 'active') {
-        this.eventStatuses[ev.id] = 'altered';
-        this.eventSummaries[ev.id] = ev.defaultAftermath.summary;
-        const cal = this.getCalendarInfo(fromDay);
-        this.chronicle.unshift({
-          id: `chr_${ev.id}_${fromDay}`,
-          eventId: ev.id,
-          day: fromDay,
-          cycleName: cal.cycleName,
-          title: ev.title,
-          summary: `${ev.defaultAftermath.summary}（你未亲临现场，世界自主推演了余波）`,
-          outcome: 'altered',
-        });
-        if (ev.defaultAftermath.worldBookEntry && !this.globalWorldBookAdditions.includes(ev.defaultAftermath.worldBookEntry)) {
-          this.globalWorldBookAdditions.push(ev.defaultAftermath.worldBookEntry);
-        }
-        if (ev.defaultAftermath.setFlags) Object.assign(this.storyFlags, ev.defaultAftermath.setFlags);
-        chronicleUpdates.push(`【自主演化】${ev.title}：${ev.defaultAftermath.summary}`);
+        const sum = this.applyTimelineOutcome(ev, 'altered');
+        chronicleUpdates.push(`【自主演化】${ev.title}：${sum}`);
       }
     }
 
@@ -957,6 +1415,25 @@ export class GameRuntimeEngine {
     // Step 7: Advance timeline lifecycle (planned -> foreshadowing -> active) & inject rumors
     const timelineNotes = this.syncTimelineStagesForCurrentDay();
     chronicleUpdates.push(...timelineNotes);
+    this.evaluateSecretPropagation();
+    this.evaluateArcProgress();
+
+    // Auto milestone snapshot on new dawn if any event is marked milestone today
+    if (this.world.timelineEvents.some((ev) => ev.milestone && ev.triggerDay === this.day)) {
+      this.captureMilestone(`第 ${this.day} 日 · ${this.getCurrentSlotLabel()}（关键节点）`);
+    }
+
+    // Add quiet night whisper entry
+    const nightHint = this.nightWhispers[0];
+    if (nightHint && !this.backstageFeed.some((b) => b.kind === 'night_whisper' && b.day === fromDay)) {
+      this.pushBackstage({
+        kind: 'night_whisper',
+        title: `第 ${fromDay} 日 · 庄园夜话`,
+        detail: nightHint,
+        actorIds: [],
+        spoilerLevel: 'inferred',
+      });
+    }
 
     // Step 8: Re-schedule all NPCs for the new morning & condense daily memories
     this.behavior.initFromWorld(this.world, this.getConditionContext(), this.getActiveEvents());
@@ -964,6 +1441,12 @@ export class GameRuntimeEngine {
       if ((this.npcMemories[c.id]?.length || 0) > 0) {
         memoryNotes.push(`${c.name} 整理了 ${this.npcMemories[c.id].length} 条近期记忆`);
       }
+    }
+
+    const ending = this.evaluateEndings();
+    if (ending) {
+      this.emitSnapshot();
+      return;
     }
 
     const resourceChanges = this.world.resources
@@ -1007,11 +1490,17 @@ export class GameRuntimeEngine {
 
       const condOk = !ev.triggerCondition || evaluateCondition(ev.triggerCondition, ctx);
 
-      if (this.day >= ev.triggerDay && condOk) {
+      if (this.day === ev.triggerDay && this.hour >= ev.startHour - 0.05 && condOk) {
         if (st !== 'active') {
           this.eventStatuses[ev.id] = 'active';
           notes.push(`【大事件爆发】${ev.title} — 前往目标场景参与演绎！`);
+          if (ev.milestone && !this.milestones.some((m) => m.day === this.day && m.label.includes(ev.title))) {
+            this.captureMilestone(`第 ${this.day} 日 · ${ev.title}前`);
+          }
         }
+      } else if (this.day > ev.triggerDay && condOk && st !== 'active') {
+        this.eventStatuses[ev.id] = 'active';
+        notes.push(`【大事件爆发】${ev.title} — 前往目标场景参与演绎！`);
       } else if (this.day >= ev.triggerDay - ev.foreshadowDays && this.day < ev.triggerDay) {
         if (st !== 'foreshadowing') {
           this.eventStatuses[ev.id] = 'foreshadowing';
@@ -1050,6 +1539,9 @@ export class GameRuntimeEngine {
       if (trig.effect.resourceDeltas) this.applyResourceDeltas(trig.effect.resourceDeltas);
       if (trig.effect.grantItems) {
         for (const g of trig.effect.grantItems) this.inventory[g.id] = (this.inventory[g.id] ?? 0) + g.qty;
+      }
+      if (trig.effect.grantEvidenceIds) {
+        for (const evId of trig.effect.grantEvidenceIds) this.grantEvidence(evId, trig.name);
       }
       if (trig.effect.appendWorldBook && !this.globalWorldBookAdditions.includes(trig.effect.appendWorldBook)) {
         this.globalWorldBookAdditions.push(trig.effect.appendWorldBook);
@@ -1100,16 +1592,35 @@ export class GameRuntimeEngine {
       lateLabel: this.world.calendar.lateOrCurfewLabel,
       timeScale: this.timeScale,
       paused: this.paused,
+      clockMode: this.world.calendar.clockMode || 'realtime',
+      currentSlotLabel: this.getCurrentSlotLabel(),
       weatherTag: this.weatherTag,
       weatherLabel,
       resources: { ...this.resources },
       inventory: { ...this.inventory },
       selectedHotbarIndex: this.selectedHotbarIndex,
       storyFlags: { ...this.storyFlags },
+      playerEvidence: [...this.playerEvidence],
+      npcVitalStates: { ...this.npcVitalStates },
+      npcArcStates: JSON.parse(JSON.stringify(this.npcArcStates)),
+      brokenLieIds: Array.from(this.brokenLieIds),
       npcAffinity: { ...this.npcAffinity },
       npcPsych: JSON.parse(JSON.stringify(this.npcPsych)),
       npcMemories: JSON.parse(JSON.stringify(this.npcMemories)),
       npcRumors: JSON.parse(JSON.stringify(this.npcRumors)),
+      backstageFeed: JSON.parse(JSON.stringify(this.backstageFeed)),
+      nightWhispers: [...this.nightWhispers],
+      milestones: this.milestones.map((m) => ({
+        snapshotId: m.snapshotId,
+        label: m.label,
+        day: m.day,
+        hour: m.hour,
+        branchId: m.branchId,
+        createdAt: m.createdAt,
+        state: m.state,
+      })),
+      activeEnding: this.world.endings?.find((e) => e.id === this.activeEndingId) || null,
+      latestBackstageToast: this.latestBackstageToast,
       globalWorldBookAdditions: [...this.globalWorldBookAdditions],
       eventStatuses: { ...this.eventStatuses },
       eventSummaries: { ...this.eventSummaries },
@@ -1128,10 +1639,12 @@ export class GameRuntimeEngine {
   }
 
   public exportSaveState(slotId: string): GameSaveState {
-    return {
+    const raw: GameSaveState = {
       slotId,
       worldId: this.world.id,
       savedAt: new Date().toISOString(),
+      saveVersion: 2,
+      branchId: this.branchId,
       day: this.day,
       hour: this.hour,
       weatherTag: this.weatherTag,
@@ -1155,39 +1668,65 @@ export class GameRuntimeEngine {
       globalWorldBookAdditions: [...this.globalWorldBookAdditions],
       eventStatuses: { ...this.eventStatuses },
       eventSummaries: { ...this.eventSummaries },
-      chronicle: [...this.chronicle],
-      mailbox: [...this.mailbox],
-      pendingMail: [...this.pendingMail],
+      chronicle: JSON.parse(JSON.stringify(this.chronicle)),
+      mailbox: JSON.parse(JSON.stringify(this.mailbox)),
+      pendingMail: JSON.parse(JSON.stringify(this.pendingMail)),
+      playerEvidence: [...this.playerEvidence],
+      npcVitalStates: { ...this.npcVitalStates },
+      npcArcStates: JSON.parse(JSON.stringify(this.npcArcStates)),
+      memoryRecords: JSON.parse(JSON.stringify(this.memoryRecords)),
+      brokenLieIds: Array.from(this.brokenLieIds),
+      secretKnowers: JSON.parse(JSON.stringify(this.secretKnowers)),
+      backstageFeed: JSON.parse(JSON.stringify(this.backstageFeed)),
+      nightWhispers: [...this.nightWhispers],
+      activeEndingId: this.activeEndingId,
+      overheardCache: JSON.parse(JSON.stringify(this.overheardCache)),
     };
+    return JSON.parse(JSON.stringify(raw)) as GameSaveState;
   }
 
   public loadSaveState(save: GameSaveState) {
     if (save.worldId !== this.world.id) return;
-    this.day = save.day;
-    this.hour = save.hour;
-    this.weatherTag = save.weatherTag;
+    const copy = JSON.parse(JSON.stringify(save)) as GameSaveState;
+    this.branchId = copy.branchId || 'main';
+    this.day = copy.day;
+    this.hour = copy.hour;
+    this.weatherTag = copy.weatherTag;
     this.player = {
-      ...save.player,
+      ...copy.player,
       animFrame: 0,
       animTimer: 0,
     };
-    this.resources = { ...save.resources };
-    this.inventory = { ...save.inventory };
-    this.selectedHotbarIndex = save.selectedHotbarIndex ?? 0;
-    this.storyFlags = { ...save.storyFlags };
-    this.firedTriggers = new Set(save.firedTriggers || []);
-    this.hotspotCooldowns = save.hotspotCooldowns || {};
-    this.statefulTileStages = { ...save.statefulTileStages };
-    this.npcAffinity = { ...save.npcAffinity };
-    this.npcPsych = save.npcPsych || {};
-    this.npcMemories = save.npcMemories || {};
-    this.npcRumors = save.npcRumors || {};
-    this.globalWorldBookAdditions = [...(save.globalWorldBookAdditions || [])];
-    this.eventStatuses = { ...save.eventStatuses };
-    this.eventSummaries = { ...save.eventSummaries };
-    this.chronicle = [...(save.chronicle || [])];
-    this.mailbox = [...(save.mailbox || [])];
-    this.pendingMail = [...(save.pendingMail || [])];
+    this.resources = { ...copy.resources };
+    this.inventory = { ...copy.inventory };
+    this.selectedHotbarIndex = copy.selectedHotbarIndex ?? 0;
+    this.storyFlags = { ...copy.storyFlags };
+    this.firedTriggers = new Set(copy.firedTriggers || []);
+    this.hotspotCooldowns = copy.hotspotCooldowns || {};
+    this.statefulTileStages = { ...copy.statefulTileStages };
+    this.npcAffinity = { ...copy.npcAffinity };
+    this.npcPsych = copy.npcPsych || {};
+    this.npcMemories = copy.npcMemories || {};
+    this.npcRumors = copy.npcRumors || {};
+    this.globalWorldBookAdditions = [...(copy.globalWorldBookAdditions || [])];
+    this.eventStatuses = { ...copy.eventStatuses };
+    this.eventSummaries = { ...copy.eventSummaries };
+    this.chronicle = [...(copy.chronicle || [])];
+    this.mailbox = [...(copy.mailbox || [])];
+    this.pendingMail = [...(copy.pendingMail || [])];
+    this.playerEvidence = [...(copy.playerEvidence || [])];
+    this.npcVitalStates = copy.npcVitalStates || {};
+    for (const c of this.world.characters) {
+      if (!this.npcVitalStates[c.id]) this.npcVitalStates[c.id] = c.initialVitalState ?? 'alive';
+    }
+    this.npcArcStates = copy.npcArcStates || {};
+    this.memoryRecords = copy.memoryRecords || [];
+    this.brokenLieIds = new Set(copy.brokenLieIds || []);
+    this.secretKnowers = copy.secretKnowers || {};
+    this.backstageFeed = copy.backstageFeed || [];
+    this.nightWhispers = copy.nightWhispers || [];
+    this.activeEndingId = copy.activeEndingId;
+    this.overheardCache = copy.overheardCache || [];
 
     this.behavior.initFromWorld(this.world, this.getConditionContext(), this.getActiveEvents());
     this.emitSnapshot();

@@ -9,4 +9,5 @@ export * from './core/GameRuntimeEngine';
 export * from './samples/mapBuilder';
 export * from './samples/oakbrookValley';
 export * from './samples/greyTowerAcademy';
+export * from './samples/blackreefManor';
 export * from './samples/blankProject';

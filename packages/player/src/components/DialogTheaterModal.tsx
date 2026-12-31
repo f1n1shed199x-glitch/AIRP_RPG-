@@ -2,13 +2,14 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   CharacterCard,
   DeltaSettlement,
+  EvidenceDef,
   ItemDef,
   LLMConfig,
   TimelineEvent,
   WorldPack,
 } from '@airp/schema';
 import { NarrativeKernel, ProceduralAtlas, RuntimeSnapshot, TheaterMessage } from '@airp/engine';
-import { Gift, Send, Sparkles, X } from 'lucide-react';
+import { FileSearch, Gift, LogOut, Send, Sparkles, X } from 'lucide-react';
 
 interface DialogTheaterModalProps {
   world: WorldPack;
@@ -19,6 +20,7 @@ interface DialogTheaterModalProps {
   llmConfig: LLMConfig;
   giftableItems: Array<{ item: ItemDef; qty: number }>;
   onGiftItem: (npcId: string, itemId: string) => { ok: boolean; reaction: string; delta: number };
+  onLieBroken?: (npcId: string, lieId: string, setFlagOnBreak?: string) => void;
   onComplete: (delta: DeltaSettlement | null, resolvedEventId?: string) => void;
 }
 
@@ -31,6 +33,7 @@ export const DialogTheaterModal: React.FC<DialogTheaterModalProps> = ({
   llmConfig,
   giftableItems,
   onGiftItem,
+  onLieBroken,
   onComplete,
 }) => {
   const lead = participants[0];
@@ -60,8 +63,13 @@ export const DialogTheaterModal: React.FC<DialogTheaterModalProps> = ({
   const [settling, setSettling] = useState(false);
   const [settlement, setSettlement] = useState<DeltaSettlement | null>(null);
   const [showGiftMenu, setShowGiftMenu] = useState(false);
+  const [showEvidenceMenu, setShowEvidenceMenu] = useState(false);
   const [giftTargetId, setGiftTargetId] = useState(lead.id);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const ownedEvidences: EvidenceDef[] = useMemo(() => {
+    return (world.evidences || []).filter((e) => snapshot.playerEvidence.includes(e.id));
+  }, [world.evidences, snapshot.playerEvidence]);
 
   const portraits = useMemo(() => {
     const map: Record<string, string> = {};
@@ -104,6 +112,9 @@ export const DialogTheaterModal: React.FC<DialogTheaterModalProps> = ({
         npcAffinity: snapshot.npcAffinity,
         npcMemories: snapshot.npcMemories,
         npcRumors: snapshot.npcRumors,
+        npcArcStates: snapshot.npcArcStates,
+        brokenLieIds: snapshot.brokenLieIds,
+        playerEvidenceIds: snapshot.playerEvidence,
         globalWorldBookAdditions: snapshot.globalWorldBookAdditions,
         activeEvent,
         history: nextHistory,
@@ -154,6 +165,71 @@ export const DialogTheaterModal: React.FC<DialogTheaterModalProps> = ({
     setShowGiftMenu(false);
     scrollBottom();
     void npc;
+  };
+
+  const handlePresentEvidence = async (ev: EvidenceDef) => {
+    if (busy || settling) return;
+    setShowEvidenceMenu(false);
+    const playerMsg: TheaterMessage = {
+      id: `m_ev_${Date.now()}`,
+      speakerId: 'player',
+      speakerName: '你（出示证物）',
+      text: `【出示${ev.kind === 'testimony' ? '证词' : '证物'} · ${ev.name}】请你解释这个怎么回事！`,
+      timestamp: snapshot.timeText,
+    };
+    const nextHistory = [...messages, playerMsg];
+    setMessages(nextHistory);
+    setBusy(true);
+    scrollBottom();
+
+    try {
+      const res = await NarrativeKernel.presentEvidenceTurn(
+        llmConfig,
+        {
+          world,
+          day: snapshot.day,
+          hour: snapshot.hour,
+          weatherLabel: snapshot.weatherLabel,
+          mapName: snapshot.mapName,
+          participants,
+          npcAffinity: snapshot.npcAffinity,
+          npcMemories: snapshot.npcMemories,
+          npcRumors: snapshot.npcRumors,
+          npcArcStates: snapshot.npcArcStates,
+          brokenLieIds: snapshot.brokenLieIds,
+          playerEvidenceIds: snapshot.playerEvidence,
+          globalWorldBookAdditions: snapshot.globalWorldBookAdditions,
+          activeEvent,
+          history: nextHistory,
+          playerInput: playerMsg.text,
+        },
+        ev
+      );
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m_ev_n_${Date.now()}`,
+          speakerId: 'narrator',
+          speakerName: res.matchedLie ? '异议成立！' : '当庭对质',
+          text: res.narratorLine,
+          timestamp: snapshot.timeText,
+        },
+        {
+          id: `m_ev_r_${Date.now()}`,
+          speakerId: res.reply.npcId,
+          speakerName: res.reply.name,
+          text: res.reply.text,
+          timestamp: snapshot.timeText,
+        },
+      ]);
+      if (res.matchedLie && res.brokenLieId) {
+        onLieBroken?.(res.reply.npcId, res.brokenLieId, res.setFlagOnBreak);
+      }
+      scrollBottom();
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleFinishAndSettle = async () => {
@@ -222,26 +298,82 @@ export const DialogTheaterModal: React.FC<DialogTheaterModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            {(world.evidences?.length || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowEvidenceMenu((v) => !v);
+                  setShowGiftMenu(false);
+                }}
+                className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition whitespace-nowrap ${
+                  showEvidenceMenu
+                    ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                    : 'border-slate-700 text-slate-200 hover:bg-slate-800'
+                }`}
+              >
+                <FileSearch className="h-3.5 w-3.5 text-amber-400" />
+                出示证物 ({ownedEvidences.length})
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => setShowGiftMenu((v) => !v)}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 whitespace-nowrap"
+              onClick={() => {
+                setShowGiftMenu((v) => !v);
+                setShowEvidenceMenu(false);
+              }}
+              className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 whitespace-nowrap"
             >
               <Gift className="h-3.5 w-3.5 text-amber-400" />
               赠礼
             </button>
             <button
               type="button"
+              onClick={() => onComplete(null)}
+              disabled={settling}
+              title="暂时离开，保留当前事件状态不结算"
+              className="flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              暂离
+            </button>
+            <button
+              type="button"
               onClick={handleFinishAndSettle}
               disabled={settling}
-              className="flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 whitespace-nowrap"
+              className="flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-700 whitespace-nowrap"
             >
               <X className="h-3.5 w-3.5" />
-              {settling ? '结算中...' : '结束并结算'}
+              {settling ? '结算中...' : '结算'}
             </button>
           </div>
         </div>
+
+        {/* Evidence Drawer */}
+        {showEvidenceMenu && (
+          <div className="border-b border-amber-500/30 bg-slate-950/85 px-5 py-3">
+            <div className="mb-2 text-xs text-amber-300">
+              选择一项合法证物/证词当庭出示（空口质问无法击穿谎言）
+            </div>
+            {ownedEvidences.length === 0 ? (
+              <p className="text-xs text-slate-500">尚未搜集到任何证物或证词，请先探索书房、药剂室、二楼房门与灯塔暗格。</p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {ownedEvidences.map((ev) => (
+                  <button
+                    key={ev.id}
+                    type="button"
+                    onClick={() => void handlePresentEvidence(ev)}
+                    className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-slate-900 px-3 py-1.5 text-xs text-amber-100 hover:bg-amber-500/20"
+                  >
+                    <span>{ev.icon}</span>
+                    <span>{ev.name}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Gift Drawer */}
         {showGiftMenu && (

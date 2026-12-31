@@ -9,6 +9,9 @@ import {
   WorldPack,
 } from '@airp/schema';
 import {
+  BLACKREEF_PUBLISH_CONFIG,
+  BLACKREEF_SKIN,
+  BLACKREEF_WORLD,
   createBlankProject,
   DEFAULT_LLM_CONFIG,
   GREY_TOWER_PUBLISH_CONFIG,
@@ -64,15 +67,15 @@ function deepClone<T>(obj: T): T {
 }
 
 export const StudioApp: React.FC = () => {
-  const [activeProjectKey, setActiveProjectKey] = useState<'oakbrook' | 'greytower' | string>('oakbrook');
-  const [world, setWorld] = useState<WorldPack>(() => deepClone(OAKBROOK_WORLD));
-  const [skin, setSkin] = useState<SkinPack>(() => deepClone(OAKBROOK_SKIN));
-  const [publishConfig, setPublishConfig] = useState<PublishConfig>(() => deepClone(OAKBROOK_PUBLISH_CONFIG));
+  const [activeProjectKey, setActiveProjectKey] = useState<'blackreef' | 'oakbrook' | 'greytower' | string>('blackreef');
+  const [world, setWorld] = useState<WorldPack>(() => deepClone(BLACKREEF_WORLD));
+  const [skin, setSkin] = useState<SkinPack>(() => deepClone(BLACKREEF_SKIN));
+  const [publishConfig, setPublishConfig] = useState<PublishConfig>(() => deepClone(BLACKREEF_PUBLISH_CONFIG));
   const [savedProjects, setSavedProjects] = useState<StudioProjectRecord[]>([]);
   const [llmConfig, setLlmConfig] = useState<LLMConfig>(DEFAULT_LLM_CONFIG);
 
   const [activeTab, setActiveTab] = useState<StudioTab>('playtest');
-  const [selectedMapId, setSelectedMapId] = useState<string>(OAKBROOK_WORLD.homeSpawn.mapId);
+  const [selectedMapId, setSelectedMapId] = useState<string>(BLACKREEF_WORLD.homeSpawn.mapId);
   const [highlightTargetId, setHighlightTargetId] = useState<string | undefined>(undefined);
   const [saveToast, setSaveToast] = useState<string | null>(null);
 
@@ -85,9 +88,15 @@ export const StudioApp: React.FC = () => {
 
   const validationReport = useMemo(() => PackValidator.validate(world, skin), [world, skin]);
 
-  const switchToSample = (which: 'oakbrook' | 'greytower') => {
+  const switchToSample = (which: 'blackreef' | 'oakbrook' | 'greytower') => {
     setHighlightTargetId(undefined);
-    if (which === 'oakbrook') {
+    if (which === 'blackreef') {
+      setActiveProjectKey('blackreef');
+      setWorld(deepClone(BLACKREEF_WORLD));
+      setSkin(deepClone(BLACKREEF_SKIN));
+      setPublishConfig(deepClone(BLACKREEF_PUBLISH_CONFIG));
+      setSelectedMapId(BLACKREEF_WORLD.homeSpawn.mapId);
+    } else if (which === 'oakbrook') {
       setActiveProjectKey('oakbrook');
       setWorld(deepClone(OAKBROOK_WORLD));
       setSkin(deepClone(OAKBROOK_SKIN));
@@ -279,10 +288,11 @@ export const StudioApp: React.FC = () => {
             )}
             <div className="flex md:hidden items-center gap-1.5">
               <select
-                value={activeProjectKey === 'greytower' ? 'greytower' : 'oakbrook'}
-                onChange={(e) => switchToSample(e.target.value as 'oakbrook' | 'greytower')}
+                value={activeProjectKey === 'greytower' ? 'greytower' : activeProjectKey === 'oakbrook' ? 'oakbrook' : 'blackreef'}
+                onChange={(e) => switchToSample(e.target.value as 'blackreef' | 'oakbrook' | 'greytower')}
                 className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100"
               >
+                <option value="blackreef">黑礁庄园</option>
                 <option value="oakbrook">橡木溪谷</option>
                 <option value="greytower">灰塔学院</option>
               </select>
