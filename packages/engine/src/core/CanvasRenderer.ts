@@ -16,6 +16,7 @@ export interface StudioDebugOverlayOptions {
   showAnchors?: boolean;
   showHotspots?: boolean;
   showStatefulTiles?: boolean;
+  showAcousticZones?: boolean;
   highlightTargetId?: string;
 }
 
@@ -111,40 +112,29 @@ export class CanvasRenderer {
     return canvas;
   }
 
-  public render(canvas: HTMLCanvasElement, state: RenderFrameState) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  public static computeViewport(
+    canvas: HTMLCanvasElement,
+    map: UniversalMap,
+    skin: SkinPack,
+    player: { x: number; y: number },
+    isDebugOverlay: boolean
+  ) {
     const rect = canvas.getBoundingClientRect();
     const cssW = Math.max(240, Math.floor(rect.width));
     const cssH = Math.max(180, Math.floor(rect.height));
+    const scaleX = cssW / Math.max(1, rect.width);
+    const scaleY = cssH / Math.max(1, rect.height);
 
-    if (canvas.width !== Math.floor(cssW * dpr) || canvas.height !== Math.floor(cssH * dpr)) {
-      canvas.width = Math.floor(cssW * dpr);
-      canvas.height = Math.floor(cssH * dpr);
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.imageSmoothingEnabled = false;
-
-    // Fill backdrop
-    ctx.fillStyle = state.skin.palette.wallTop;
-    ctx.fillRect(0, 0, cssW, cssH);
-
-    const ts = state.skin.pixelScale;
-    // Choose crisp integer pixel scale so 16px tiles render ~48px and 32px tiles render ~64px
-    const targetDisplayTile = state.debugOverlay ? 36 : 48;
+    const ts = skin.pixelScale;
+    const targetDisplayTile = isDebugOverlay ? 36 : 48;
     const zoom = Math.max(1, Math.round(targetDisplayTile / ts));
     const displayTile = ts * zoom;
 
-    const mapPixelW = state.map.width * displayTile;
-    const mapPixelH = state.map.height * displayTile;
+    const mapPixelW = map.width * displayTile;
+    const mapPixelH = map.height * displayTile;
 
-    // Camera center on player (or center map if smaller than viewport)
-    let camX = state.player.x * displayTile - cssW / 2;
-    let camY = state.player.y * displayTile - cssH / 2;
+    let camX = player.x * displayTile - cssW / 2;
+    let camY = player.y * displayTile - cssH / 2;
 
     if (mapPixelW <= cssW) {
       camX = -(cssW - mapPixelW) / 2;
@@ -160,6 +150,53 @@ export class CanvasRenderer {
 
     const offsetX = -Math.round(camX);
     const offsetY = -Math.round(camY);
+
+    return { cssW, cssH, scaleX, scaleY, displayTile, mapPixelW, mapPixelH, camX, camY, offsetX, offsetY };
+  }
+
+  public static screenToTile(
+    canvas: HTMLCanvasElement,
+    map: UniversalMap,
+    skin: SkinPack,
+    player: { x: number; y: number },
+    clientX: number,
+    clientY: number,
+    isDebugOverlay = true
+  ): { x: number; y: number } | null {
+    const rect = canvas.getBoundingClientRect();
+    const vp = CanvasRenderer.computeViewport(canvas, map, skin, player, isDebugOverlay);
+    const px = (clientX - rect.left) * vp.scaleX;
+    const py = (clientY - rect.top) * vp.scaleY;
+    const tx = Math.floor((px - vp.offsetX) / vp.displayTile);
+    const ty = Math.floor((py - vp.offsetY) / vp.displayTile);
+    if (tx < 0 || ty < 0 || tx >= map.width || ty >= map.height) return null;
+    return { x: tx, y: ty };
+  }
+
+  public render(canvas: HTMLCanvasElement, state: RenderFrameState) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vp = CanvasRenderer.computeViewport(canvas, state.map, state.skin, state.player, Boolean(state.debugOverlay));
+    const { cssW, cssH, displayTile, mapPixelW, mapPixelH, offsetX, offsetY } = vp;
+
+    const targetW = Math.floor(cssW * dpr);
+    const targetH = Math.floor(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(canvas.width / cssW, canvas.height / cssH);
+    ctx.imageSmoothingEnabled = false;
+
+    // Fill backdrop
+    ctx.fillStyle = state.skin.palette.wallTop;
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const ts = state.skin.pixelScale;
 
     // 1. Cached static map layers
     const staticCanvas = this.getStaticMapCanvas(state.map, state.skin);
@@ -407,6 +444,28 @@ export class CanvasRenderer {
         ctx.strokeStyle = '#a855f7';
         ctx.lineWidth = 2;
         ctx.strokeRect(ox + st.x * tilePx + 2, oy + st.y * tilePx + 2, tilePx - 4, tilePx - 4);
+      }
+    }
+
+    if (dbg.showAcousticZones && state.map.acousticZones) {
+      for (const z of state.map.acousticZones) {
+        const highlighted = dbg.highlightTargetId === z.id;
+        ctx.save();
+        ctx.fillStyle = highlighted ? 'rgba(253, 224, 71, 0.25)' : 'rgba(34, 211, 238, 0.14)';
+        ctx.strokeStyle = highlighted ? '#fde047' : '#22d3ee';
+        ctx.lineWidth = highlighted ? 3 : 2;
+        ctx.setLineDash([5, 4]);
+        const zx = ox + z.x * tilePx;
+        const zy = oy + z.y * tilePx;
+        const zw = z.width * tilePx;
+        const zh = z.height * tilePx;
+        ctx.fillRect(zx, zy, zw, zh);
+        ctx.strokeRect(zx, zy, zw, zh);
+        ctx.setLineDash([]);
+        ctx.font = 'bold 10px sans-serif';
+        ctx.fillStyle = '#a5f3fc';
+        ctx.fillText(z.label, zx + 4, zy + 12);
+        ctx.restore();
       }
     }
 

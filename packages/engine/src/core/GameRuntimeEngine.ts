@@ -93,6 +93,15 @@ export interface ArcShiftNotice {
   transitionText: string;
 }
 
+export interface SandboxOverrides {
+  label?: string;
+  day?: number;
+  flags?: Record<string, boolean>;
+  evidenceIds?: string[];
+  vitalStates?: Record<string, VitalState>;
+  arcStageIds?: Record<string, string>;
+}
+
 export interface RuntimeCallbacks {
   onSnapshot?: (snap: RuntimeSnapshot) => void;
   onToast?: (msg: string) => void;
@@ -303,6 +312,44 @@ export class GameRuntimeEngine {
       this.keys.clear();
       this.virtualAxis = { x: 0, y: 0 };
     }
+    this.emitSnapshot();
+  }
+
+  public applySandboxOverrides(overrides: SandboxOverrides) {
+    if (typeof overrides.day === 'number' && overrides.day >= 1) {
+      this.day = Math.floor(overrides.day);
+    }
+    if (overrides.flags) {
+      for (const [k, v] of Object.entries(overrides.flags)) {
+        this.storyFlags[k] = Boolean(v);
+      }
+    }
+    if (overrides.evidenceIds && overrides.evidenceIds.length > 0) {
+      const merged = new Set(this.playerEvidence);
+      for (const id of overrides.evidenceIds) merged.add(id);
+      this.playerEvidence = Array.from(merged);
+    }
+    if (overrides.vitalStates) {
+      for (const [npcId, state] of Object.entries(overrides.vitalStates)) {
+        this.npcVitalStates[npcId] = state;
+      }
+    }
+    if (overrides.arcStageIds) {
+      for (const [npcId, stageId] of Object.entries(overrides.arcStageIds)) {
+        const card = this.world.characters.find((c) => c.id === npcId);
+        const stage = card?.arcStages?.find((s) => s.id === stageId);
+        if (stage) {
+          this.npcArcStates[npcId] = {
+            stageId: stage.id,
+            inertiaNotes: [stage.inertiaNote],
+          };
+        }
+      }
+    }
+    this.syncTimelineStagesForCurrentDay();
+    this.behavior.initFromWorld(this.world, this.getConditionContext(), this.getActiveEvents());
+    this.evaluateSecretPropagation();
+    this.evaluateEndings();
     this.emitSnapshot();
   }
 

@@ -50,6 +50,15 @@ export interface EvidencePresentResult {
   reply: { npcId: string; name: string; text: string };
 }
 
+export interface ArcStagePreviewItem {
+  stageId: string;
+  stageLabel: string;
+  phaseTag: 'initial' | 'liminal' | 'shifted';
+  reply: string;
+  toneNote: string;
+  inertiaVisible: string;
+}
+
 export const DEFAULT_LLM_CONFIG: LLMConfig = {
   reasoning: { provider: 'offline', baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o' },
   balanced: { provider: 'offline', baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini' },
@@ -771,6 +780,123 @@ export class NarrativeKernel {
           resourceDeltas: primaryRes ? { [primaryRes]: 60 } : {},
         },
         status: 'planned',
+      },
+    ];
+  }
+
+  static async callStructuredJson(
+    llmConfig: LLMConfig,
+    tier: ModelTier,
+    systemPrompt: string,
+    userPrompt: string
+  ): Promise<unknown | null> {
+    const slot = llmConfig[tier];
+    if (!slot || slot.provider === 'offline' || !slot.apiKey.trim()) return null;
+    const raw = await callClientDirectLLM(slot, systemPrompt, userPrompt, true, 18000);
+    if (!raw) return null;
+    return extractJsonBlock(raw);
+  }
+
+  static async previewArcStageReplies(
+    llmConfig: LLMConfig,
+    world: WorldPack,
+    character: CharacterCard,
+    playerLine: string
+  ): Promise<ArcStagePreviewItem[]> {
+    const stages = character.arcStages || [];
+    const firstStage = stages[0];
+    const lastStage = stages.length > 1 ? stages[stages.length - 1] : stages[0];
+    const line = playerLine.trim() || '你是不是还有什么没告诉我？';
+
+    const stageSpecs: Array<{
+      stageId: string;
+      stageLabel: string;
+      phaseTag: 'initial' | 'liminal' | 'shifted';
+      context: string;
+      inertia: string;
+    }> = [
+      {
+        stageId: 'initial',
+        stageLabel: '初始面具',
+        phaseTag: 'initial',
+        context: `尚未经历催化事件，严守原本设定与伪装。说话风格：${character.speechStyle}。隐藏秘密：${character.hiddenSecret}`,
+        inertia: `维持固有习惯：${character.speechStyle}`,
+      },
+      {
+        stageId: firstStage ? `liminal_${firstStage.id}` : 'liminal_default',
+        stageLabel: firstStage ? `动摇过渡期（迈向「${firstStage.label}」）` : '动摇过渡期',
+        phaseTag: 'liminal',
+        context: firstStage
+          ? `内心产生裂痕但尚未彻底切换，正在回避与试探之间拉扯。催化趋势：${firstStage.transitionText}`
+          : '内心开始动摇，语气出现轻微停顿和防备松动，但仍会下意识回到旧的防御话术。',
+        inertia: firstStage ? `旧习惯残余：${firstStage.inertiaNote}` : '仍会用原本的礼貌或冷漠掩饰迟疑。',
+      },
+      {
+        stageId: lastStage ? lastStage.id : 'shifted_default',
+        stageLabel: lastStage ? `蜕变阶段 · ${lastStage.label}` : '蜕变阶段 · 卸下伪装',
+        phaseTag: 'shifted',
+        context: lastStage
+          ? `已完成成长蜕变：${lastStage.transitionText}。必须保留旧习惯残余：${lastStage.inertiaNote}`
+          : `经历了关键打击后终于坦露部分心意，但骨子里仍带着「${character.speechStyle}」的惯性。`,
+        inertia: lastStage ? lastStage.inertiaNote : `仍留有早期「${character.speechStyle}」的痕迹。`,
+      },
+    ];
+
+    const activeTier: ModelTier =
+      llmConfig.balanced.provider !== 'offline' && llmConfig.balanced.apiKey.trim()
+        ? 'balanced'
+        : llmConfig.reasoning.provider !== 'offline' && llmConfig.reasoning.apiKey.trim()
+          ? 'reasoning'
+          : 'fast';
+
+    if (llmConfig[activeTier].provider !== 'offline' && llmConfig[activeTier].apiKey.trim()) {
+      const sys = `你是《${world.name}》的角色演出审校助手。你要演示同一角色在三个成长弧光阶段，面对玩家同一句话时如何做到“平稳蜕变且保留旧习惯残余（不突然换人/不 OOC）”。严格只输出 JSON：{ "items": [{ "stageId": string, "reply": string, "toneNote": string, "inertiaVisible": string }] }`;
+      const usr = `角色：${character.name}（${character.title}）\n简介：${character.bio}\n基础说话风格：${character.speechStyle}\n玩家台词：「${line}」\n请按以下三个阶段分别生成台词（每段 45-90 字，带简短动作描写）：\n${stageSpecs.map((s) => `- ${s.stageId} (${s.stageLabel}): ${s.context}`).join('\n')}`;
+      const parsed = await NarrativeKernel.callStructuredJson(llmConfig, activeTier, sys, usr) as { items?: unknown } | null;
+      if (parsed && Array.isArray(parsed.items) && parsed.items.length >= 3) {
+        const safeItems = parsed.items.filter((it): it is Record<string, unknown> => Boolean(it && typeof it === 'object'));
+        if (safeItems.length >= 3) {
+          return stageSpecs.map((spec, idx) => {
+            const hit = safeItems.find((it) => typeof it.stageId === 'string' && it.stageId === spec.stageId) || safeItems[idx];
+            return {
+              stageId: spec.stageId,
+              stageLabel: spec.stageLabel,
+              phaseTag: spec.phaseTag,
+              reply: typeof hit?.reply === 'string' ? hit.reply : '',
+              toneNote: typeof hit?.toneNote === 'string' ? hit.toneNote : spec.context.slice(0, 28),
+              inertiaVisible: typeof hit?.inertiaVisible === 'string' ? hit.inertiaVisible : spec.inertia,
+            };
+          });
+        }
+      }
+    }
+
+    // Deterministic offline 3-stage comparison (works with zero API key)
+    const shortSecret = character.hiddenSecret.slice(0, 22);
+    return [
+      {
+        stageId: stageSpecs[0].stageId,
+        stageLabel: stageSpecs[0].stageLabel,
+        phaseTag: 'initial',
+        reply: `（${character.name}神情镇定，指尖几乎没有停顿。）“你在说什么呢？关于「${line.slice(0, 14)}${line.length > 14 ? '…' : ''}」这种揣测，我听不懂，也没义务逐一解释。”`,
+        toneNote: `完全维持初始防御面具（${character.speechStyle.slice(0, 24)}）`,
+        inertiaVisible: `守口如瓶，将「${shortSecret}…」牢牢藏在话术背后。`,
+      },
+      {
+        stageId: stageSpecs[1].stageId,
+        stageLabel: stageSpecs[1].stageLabel,
+        phaseTag: 'liminal',
+        reply: `（${character.name}目光微微晃了一下，随即别过脸，沉默了两秒才压低声音。）“……别再用那种眼神问我了。我承认有些事没说全，但现在还不到能摊开的时候。”`,
+        toneNote: '动摇过渡期：防备出现裂痕，开始用“沉默/延期”取代干脆否认',
+        inertiaVisible: stageSpecs[1].inertia,
+      },
+      {
+        stageId: stageSpecs[2].stageId,
+        stageLabel: stageSpecs[2].stageLabel,
+        phaseTag: 'shifted',
+        reply: `（${character.name}呼出一口长气，抬眼时语气依旧克制，却不再回避你的视线。）“……既然话说到这里，我不再瞒你。有关「${shortSecret}…」的真相，我愿意和你一起面对——但别指望我立刻变得像个圣人。”`,
+        toneNote: '蜕变阶段：态度与选择发生实质转向，但绝不凭空抹去原有性格',
+        inertiaVisible: stageSpecs[2].inertia,
       },
     ];
   }

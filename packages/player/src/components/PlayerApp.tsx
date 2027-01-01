@@ -11,7 +11,7 @@ import {
   TimelineEvent,
   WorldPack,
 } from '@airp/schema';
-import { ArcShiftNotice, DEFAULT_LLM_CONFIG, GameRuntimeEngine, RuntimeSnapshot } from '@airp/engine';
+import { ArcShiftNotice, DEFAULT_LLM_CONFIG, GameRuntimeEngine, RuntimeSnapshot, SandboxOverrides } from '@airp/engine';
 import {
   Backpack,
   BookOpen,
@@ -50,6 +50,7 @@ export interface PlayerAppProps {
   publishConfig?: PublishConfig;
   forceTouchControls?: boolean;
   embeddedInStudio?: boolean;
+  sandboxOverrides?: SandboxOverrides;
 }
 
 type ActiveModal =
@@ -72,6 +73,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
   publishConfig,
   forceTouchControls = false,
   embeddedInStudio = false,
+  sandboxOverrides,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<GameRuntimeEngine | null>(null);
@@ -85,7 +87,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
   const [omniscientUnlocked, setOmniscientUnlocked] = useState<boolean>(Boolean(embeddedInStudio));
   const [llmConfig, setLlmConfig] = useState<LLMConfig>(DEFAULT_LLM_CONFIG);
   const [saves, setSaves] = useState<SaveSlotRecord[]>([]);
-  const [showIntro, setShowIntro] = useState(Boolean(publishConfig?.introText));
+  const [showIntro, setShowIntro] = useState(Boolean(publishConfig?.introText) && !sandboxOverrides);
   const [isTouchDevice, setIsTouchDevice] = useState(false);
 
   const isOnline = useOnlineStatus();
@@ -134,6 +136,7 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
       onOpenTheater: (participants, activeEvent) => setModal({ kind: 'theater', participants, activeEvent }),
       onDayRollover: (report) => setModal({ kind: 'day_summary', report }),
       onAutoSave: (state) => {
+        if (sandboxOverrides) return;
         const mapName = worldPack.maps.find((m) => m.mapId === state.player.mapId)?.displayName || state.player.mapId;
         void saveGameSlot(worldPack.id, 'autosave', mapName, state).then(() => {
           void listGameSaves(worldPack.id).then(setSaves);
@@ -143,17 +146,25 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
     engineRef.current = engine;
     setModal(null);
 
+    if (sandboxOverrides) {
+      setShowIntro(false);
+      setSaves([]);
+      engine.applySandboxOverrides(sandboxOverrides);
+    }
+
     if (canvasRef.current) {
       engine.attachCanvas(canvasRef.current);
     }
 
     void loadLLMConfig(worldPack.id).then(setLlmConfig);
-    void listGameSaves(worldPack.id).then(setSaves);
+    if (!sandboxOverrides) {
+      void listGameSaves(worldPack.id).then(setSaves);
+    }
 
     return () => {
       engine.detachCanvas();
     };
-  }, [worldPack, skinPack]);
+  }, [worldPack, skinPack, sandboxOverrides]);
 
   // Auto-pause world clock whenever any modal or intro splash is open
   useEffect(() => {
@@ -831,6 +842,10 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             void saveLLMConfig(worldPack.id, cfg);
           }}
           onSaveSlot={async (slotId) => {
+            if (sandboxOverrides) {
+              showToast('反事实沙盘试玩态已禁用持久存读档，以免覆盖正常进度');
+              return;
+            }
             const eng = engineRef.current;
             if (!eng) return;
             const st = eng.exportSaveState(slotId);
@@ -839,6 +854,10 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             showToast(`已保存至 ${slotId}`);
           }}
           onLoadSlot={async (slotId) => {
+            if (sandboxOverrides) {
+              showToast('反事实沙盘试玩态已禁用持久存读档，以免覆盖假设状态');
+              return;
+            }
             const st = await loadGameSlot(worldPack.id, slotId);
             if (st && engineRef.current) {
               engineRef.current.loadSaveState(st);
@@ -847,11 +866,23 @@ export const PlayerApp: React.FC<PlayerAppProps> = ({
             }
           }}
           onDeleteSlot={async (slotId) => {
+            if (sandboxOverrides) {
+              showToast('反事实沙盘试玩态已禁用删除正常存档');
+              return;
+            }
             await deleteGameSlot(worldPack.id, slotId);
             setSaves(await listGameSaves(worldPack.id));
           }}
           onRestartWorld={() => {
-            engineRef.current?.resetToInitialState();
+            const eng = engineRef.current;
+            if (!eng) return;
+            eng.resetToInitialState();
+            if (sandboxOverrides) {
+              eng.applySandboxOverrides(sandboxOverrides);
+              setModal(null);
+              showToast('已重置回当前反事实沙盘初始态');
+              return;
+            }
             setModal(null);
             showToast('已重新开始新旅程');
           }}

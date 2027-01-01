@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useState } from 'react';
 import {
   LLMConfig,
   PackValidator,
@@ -20,6 +20,7 @@ import {
   OAKBROOK_PUBLISH_CONFIG,
   OAKBROOK_SKIN,
   OAKBROOK_WORLD,
+  SandboxOverrides,
 } from '@airp/engine';
 import { usePWAInstall } from '@airp/player';
 import {
@@ -29,11 +30,19 @@ import {
   Download,
   Gamepad2,
   Map as MapIcon,
+  Redo2,
   Rocket,
   Save,
   ShieldCheck,
+  Sparkles,
+  Undo2,
   Users,
 } from 'lucide-react';
+import {
+  applyEditCommand,
+  EditCommand,
+  EditCommandDraft,
+} from '../commands/editCommands';
 import {
   listStudioProjects,
   loadStudioLLMConfig,
@@ -42,6 +51,7 @@ import {
   StudioProjectRecord,
 } from '../db/studioDb';
 import { ByokDiagnosticsPanel } from './ByokDiagnosticsPanel';
+import { CoCreatorSidebar } from './CoCreatorSidebar';
 import { DirectorTimelinePanel } from './DirectorTimelinePanel';
 import { ExportReleasePanel } from './ExportReleasePanel';
 import { LeftFourInOneWorkbench } from './LeftFourInOneWorkbench';
@@ -66,11 +76,117 @@ function deepClone<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj));
 }
 
+interface DocHistoryEntry {
+  world: WorldPack;
+  publishConfig: PublishConfig;
+  command: EditCommand;
+}
+
+interface StudioDocState {
+  world: WorldPack;
+  publishConfig: PublishConfig;
+  docGeneration: number;
+  revision: number;
+  undoStack: DocHistoryEntry[];
+  redoStack: DocHistoryEntry[];
+}
+
+type StudioDocAction =
+  | { type: 'DISPATCH_COMMAND'; command: EditCommand; expectedRevision?: number }
+  | { type: 'UNDO' }
+  | { type: 'REDO' }
+  | { type: 'SET_PUBLISH_CONFIG'; next: PublishConfig }
+  | { type: 'RESET_DOC'; world: WorldPack; publishConfig: PublishConfig };
+
+function studioDocReducer(state: StudioDocState, action: StudioDocAction): StudioDocState {
+  switch (action.type) {
+    case 'DISPATCH_COMMAND': {
+      if (action.expectedRevision !== undefined && action.expectedRevision !== state.revision) {
+        return state;
+      }
+      const { nextWorld } = applyEditCommand(state.world, action.command);
+      const renamed = nextWorld.name !== state.world.name;
+      const nextPublish = renamed
+        ? {
+            ...state.publishConfig,
+            gameTitle: nextWorld.name,
+            shortName: nextWorld.name.slice(0, 12),
+          }
+        : state.publishConfig;
+      return {
+        ...state,
+        world: nextWorld,
+        publishConfig: nextPublish,
+        revision: state.revision + 1,
+        undoStack: [{ world: state.world, publishConfig: state.publishConfig, command: action.command }, ...state.undoStack].slice(0, 40),
+        redoStack: [],
+      };
+    }
+    case 'UNDO': {
+      if (state.undoStack.length === 0) return state;
+      const [head, ...rest] = state.undoStack;
+      return {
+        ...state,
+        world: head.world,
+        publishConfig: head.publishConfig,
+        revision: state.revision + 1,
+        undoStack: rest,
+        redoStack: [{ world: state.world, publishConfig: state.publishConfig, command: head.command }, ...state.redoStack].slice(0, 40),
+      };
+    }
+    case 'REDO': {
+      if (state.redoStack.length === 0) return state;
+      const [head, ...rest] = state.redoStack;
+      return {
+        ...state,
+        world: head.world,
+        publishConfig: head.publishConfig,
+        revision: state.revision + 1,
+        undoStack: [{ world: state.world, publishConfig: state.publishConfig, command: head.command }, ...state.undoStack].slice(0, 40),
+        redoStack: rest,
+      };
+    }
+    case 'SET_PUBLISH_CONFIG': {
+      const pubCmd: EditCommand = {
+        id: `pub_${Date.now().toString(36)}`,
+        baseRevision: state.revision,
+        author: 'user',
+        reason: '修改发行配置',
+        ops: [],
+        createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      };
+      return {
+        ...state,
+        publishConfig: action.next,
+        revision: state.revision + 1,
+        undoStack: [{ world: state.world, publishConfig: state.publishConfig, command: pubCmd }, ...state.undoStack].slice(0, 40),
+        redoStack: [],
+      };
+    }
+    case 'RESET_DOC':
+      return {
+        world: action.world,
+        publishConfig: action.publishConfig,
+        docGeneration: state.docGeneration + 1,
+        revision: 1,
+        undoStack: [],
+        redoStack: [],
+      };
+  }
+}
+
 export const StudioApp: React.FC = () => {
   const [activeProjectKey, setActiveProjectKey] = useState<'blackreef' | 'oakbrook' | 'greytower' | string>('blackreef');
-  const [world, setWorld] = useState<WorldPack>(() => deepClone(BLACKREEF_WORLD));
+  const [doc, dispatchDoc] = useReducer(studioDocReducer, undefined, () => ({
+    world: deepClone(BLACKREEF_WORLD),
+    publishConfig: deepClone(BLACKREEF_PUBLISH_CONFIG),
+    docGeneration: 1,
+    revision: 1,
+    undoStack: [],
+    redoStack: [],
+  }));
+  const { world, publishConfig, docGeneration, revision, undoStack, redoStack } = doc;
   const [skin, setSkin] = useState<SkinPack>(() => deepClone(BLACKREEF_SKIN));
-  const [publishConfig, setPublishConfig] = useState<PublishConfig>(() => deepClone(BLACKREEF_PUBLISH_CONFIG));
   const [savedProjects, setSavedProjects] = useState<StudioProjectRecord[]>([]);
   const [llmConfig, setLlmConfig] = useState<LLMConfig>(DEFAULT_LLM_CONFIG);
 
@@ -79,44 +195,107 @@ export const StudioApp: React.FC = () => {
   const [highlightTargetId, setHighlightTargetId] = useState<string | undefined>(undefined);
   const [saveToast, setSaveToast] = useState<string | null>(null);
 
+  const [coCreatorOpen, setCoCreatorOpen] = useState(true);
+  const [sandboxOverrides, setSandboxOverrides] = useState<SandboxOverrides | null>(null);
+
   const { isInstallable, isInstalled, install } = usePWAInstall();
+
+  const flashNotice = useCallback((msg: string) => {
+    setSaveToast(msg);
+    setTimeout(() => setSaveToast(null), 2400);
+  }, []);
+
+  const dispatchCommand = useCallback(
+    (draft: EditCommandDraft, expectedRevision?: number) => {
+      const cmd: EditCommand = {
+        ...draft,
+        id: `cmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        baseRevision: expectedRevision ?? revision,
+        createdAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      };
+      dispatchDoc({ type: 'DISPATCH_COMMAND', command: cmd, expectedRevision });
+    },
+    [revision]
+  );
+
+  const handleUndo = useCallback(() => {
+    const head = undoStack[0];
+    if (!head) return;
+    dispatchDoc({ type: 'UNDO' });
+    flashNotice(`已撤销：${head.command.reason}`);
+  }, [undoStack, flashNotice]);
+
+  const handleRedo = useCallback(() => {
+    const head = redoStack[0];
+    if (!head) return;
+    dispatchDoc({ type: 'REDO' });
+    flashNotice(`已重做：${head.command.reason}`);
+  }, [redoStack, flashNotice]);
+
+  const handleUpdateWorld = useCallback(
+    (next: WorldPack, reason = '手工编辑') => {
+      dispatchCommand({
+        author: 'user',
+        reason,
+        ops: [{ type: 'replace_world', nextWorld: next }],
+      });
+    },
+    [dispatchCommand]
+  );
 
   useEffect(() => {
     void listStudioProjects().then(setSavedProjects);
     void loadStudioLLMConfig().then(setLlmConfig);
   }, []);
 
+  // Global Ctrl+Z / Ctrl+Y shortcut (ignore inside text inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
+
   const validationReport = useMemo(() => PackValidator.validate(world, skin), [world, skin]);
 
   const switchToSample = (which: 'blackreef' | 'oakbrook' | 'greytower') => {
     setHighlightTargetId(undefined);
+    setSandboxOverrides(null);
     if (which === 'blackreef') {
       setActiveProjectKey('blackreef');
-      setWorld(deepClone(BLACKREEF_WORLD));
+      dispatchDoc({ type: 'RESET_DOC', world: deepClone(BLACKREEF_WORLD), publishConfig: deepClone(BLACKREEF_PUBLISH_CONFIG) });
       setSkin(deepClone(BLACKREEF_SKIN));
-      setPublishConfig(deepClone(BLACKREEF_PUBLISH_CONFIG));
       setSelectedMapId(BLACKREEF_WORLD.homeSpawn.mapId);
     } else if (which === 'oakbrook') {
       setActiveProjectKey('oakbrook');
-      setWorld(deepClone(OAKBROOK_WORLD));
+      dispatchDoc({ type: 'RESET_DOC', world: deepClone(OAKBROOK_WORLD), publishConfig: deepClone(OAKBROOK_PUBLISH_CONFIG) });
       setSkin(deepClone(OAKBROOK_SKIN));
-      setPublishConfig(deepClone(OAKBROOK_PUBLISH_CONFIG));
       setSelectedMapId(OAKBROOK_WORLD.homeSpawn.mapId);
     } else {
       setActiveProjectKey('greytower');
-      setWorld(deepClone(GREY_TOWER_WORLD));
+      dispatchDoc({ type: 'RESET_DOC', world: deepClone(GREY_TOWER_WORLD), publishConfig: deepClone(GREY_TOWER_PUBLISH_CONFIG) });
       setSkin(deepClone(GREY_TOWER_SKIN));
-      setPublishConfig(deepClone(GREY_TOWER_PUBLISH_CONFIG));
       setSelectedMapId(GREY_TOWER_WORLD.homeSpawn.mapId);
     }
   };
 
   const handleCreateBlank = () => {
     const blank = createBlankProject();
+    setSandboxOverrides(null);
     setActiveProjectKey(blank.worldPack.id);
-    setWorld(blank.worldPack);
+    dispatchDoc({ type: 'RESET_DOC', world: blank.worldPack, publishConfig: blank.publishConfig });
     setSkin(blank.skinPack);
-    setPublishConfig(blank.publishConfig);
     setSelectedMapId(blank.worldPack.homeSpawn.mapId);
     setActiveTab('world_cast');
   };
@@ -132,15 +311,14 @@ export const StudioApp: React.FC = () => {
     };
     await saveStudioProject(rec);
     setSavedProjects(await listStudioProjects());
-    setSaveToast(`工程「${world.name}」已保存至本机 IndexedDB`);
-    setTimeout(() => setSaveToast(null), 2600);
+    flashNotice(`工程「${world.name}」已保存至本机 IndexedDB`);
   };
 
   const handleLoadSaved = (rec: StudioProjectRecord) => {
+    setSandboxOverrides(null);
     setActiveProjectKey(rec.id);
-    setWorld(deepClone(rec.worldPack));
+    dispatchDoc({ type: 'RESET_DOC', world: deepClone(rec.worldPack), publishConfig: deepClone(rec.publishConfig) });
     setSkin(deepClone(rec.skinPack));
-    setPublishConfig(deepClone(rec.publishConfig));
     setSelectedMapId(rec.worldPack.homeSpawn.mapId);
   };
 
@@ -161,7 +339,17 @@ export const StudioApp: React.FC = () => {
     const nextMaps = exists
       ? world.maps.map((m) => (m.mapId === map.mapId ? map : m))
       : [...world.maps, map];
-    setWorld({ ...world, maps: nextMaps });
+    dispatchCommand({
+      author: 'import',
+      reason: `导入地图「${map.displayName}」`,
+      ops: [{ type: 'replace_world', nextWorld: { ...world, maps: nextMaps } }],
+    });
+  };
+
+  const handleLaunchSandboxPlaytest = (overrides: SandboxOverrides) => {
+    setSandboxOverrides(overrides);
+    setActiveTab('playtest');
+    flashNotice(`已进入反事实沙盘试玩态：${overrides.label || ''}`);
   };
 
   const handleSaveLLM = (next: LLMConfig) => {
@@ -279,13 +467,45 @@ export const StudioApp: React.FC = () => {
             </span>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             {saveToast && (
-              <span className="hidden sm:inline-flex items-center gap-1 text-xs text-emerald-400">
+              <span className="hidden xl:inline-flex items-center gap-1 text-xs text-emerald-400">
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 {saveToast}
               </span>
             )}
+            <div className="flex items-center rounded-lg border border-slate-800 bg-slate-900 p-0.5">
+              <button
+                type="button"
+                disabled={undoStack.length === 0}
+                onClick={handleUndo}
+                className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30"
+                title={undoStack[0] ? `撤销：${undoStack[0].command.reason} (Ctrl+Z)` : '无可撤销操作'}
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={redoStack.length === 0}
+                onClick={handleRedo}
+                className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-30"
+                title={redoStack[0] ? `重做：${redoStack[0].command.reason} (Ctrl+Y)` : '无可重做操作'}
+              >
+                <Redo2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCoCreatorOpen((v) => !v)}
+              className={`hidden md:inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition whitespace-nowrap ${
+                coCreatorOpen
+                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+              AI 共创助手
+            </button>
             <div className="flex md:hidden items-center gap-1.5">
               <select
                 value={activeProjectKey === 'greytower' ? 'greytower' : activeProjectKey === 'oakbrook' ? 'oakbrook' : 'blackreef'}
@@ -316,63 +536,92 @@ export const StudioApp: React.FC = () => {
           </div>
         </header>
 
-        {/* Active Workspace Viewport */}
-        <main className="flex-1 overflow-y-auto bg-slate-950">
-          {activeTab === 'playtest' && (
-            <LivePlaytestPanel world={world} skin={skin} publishConfig={publishConfig} />
-          )}
-          {activeTab === 'maps' && (
-            <MapInspectorPanel
+        {/* Active Workspace Viewport + Right Co-Creator Sidebar */}
+        <div className="flex flex-1 overflow-hidden">
+          <main className="flex-1 overflow-y-auto bg-slate-950 min-w-0">
+            {activeTab === 'playtest' && (
+              <LivePlaytestPanel
+                world={world}
+                skin={skin}
+                publishConfig={publishConfig}
+                sandboxOverrides={sandboxOverrides}
+                onClearSandbox={() => setSandboxOverrides(null)}
+              />
+            )}
+            {activeTab === 'maps' && (
+              <MapInspectorPanel
+                world={world}
+                skin={skin}
+                selectedMapId={selectedMapId}
+                highlightTargetId={highlightTargetId}
+                onSelectMapId={(id) => {
+                  setSelectedMapId(id);
+                  setHighlightTargetId(undefined);
+                }}
+                onImportMap={handleImportMap}
+                onDispatchCommand={dispatchCommand}
+              />
+            )}
+            {activeTab === 'world_cast' && (
+              <WorldAndCastPanel
+                world={world}
+                skin={skin}
+                llmConfig={llmConfig}
+                onUpdateWorld={handleUpdateWorld}
+                onUpdateSkin={setSkin}
+              />
+            )}
+            {activeTab === 'timeline' && (
+              <DirectorTimelinePanel
+                world={world}
+                llmConfig={llmConfig}
+                onUpdateWorld={handleUpdateWorld}
+                onLaunchSandboxPlaytest={handleLaunchSandboxPlaytest}
+              />
+            )}
+            {activeTab === 'validator' && (
+              <ValidatorPanel report={validationReport} onLocateIssue={handleLocateIssue} />
+            )}
+            {activeTab === 'byok' && (
+              <ByokDiagnosticsPanel llmConfig={llmConfig} onSaveLLMConfig={handleSaveLLM} />
+            )}
+            {activeTab === 'export' && (
+              <ExportReleasePanel
+                world={world}
+                skin={skin}
+                publishConfig={publishConfig}
+                validationReport={validationReport}
+                onUpdatePublishConfig={(next) => dispatchDoc({ type: 'SET_PUBLISH_CONFIG', next })}
+                onOpenValidator={() => setActiveTab('validator')}
+              />
+            )}
+          </main>
+
+          {coCreatorOpen && (
+            <CoCreatorSidebar
+              key={`${world.id}_${docGeneration}`}
               world={world}
               skin={skin}
-              selectedMapId={selectedMapId}
-              highlightTargetId={highlightTargetId}
-              onSelectMapId={(id) => {
-                setSelectedMapId(id);
-                setHighlightTargetId(undefined);
-              }}
-              onImportMap={handleImportMap}
-            />
-          )}
-          {activeTab === 'world_cast' && (
-            <WorldAndCastPanel
-              world={world}
-              skin={skin}
-              onUpdateWorld={(next) => {
-                setWorld(next);
-                setPublishConfig((p) => ({
-                  ...p,
-                  gameTitle: next.name,
-                  shortName: next.name.slice(0, 12),
-                }));
-              }}
-              onUpdateSkin={setSkin}
-            />
-          )}
-          {activeTab === 'timeline' && (
-            <DirectorTimelinePanel
-              world={world}
               llmConfig={llmConfig}
-              onUpdateWorld={setWorld}
+              selectedMapId={selectedMapId}
+              activeTab={activeTab}
+              docGeneration={docGeneration}
+              revision={revision}
+              recentHistory={undoStack.map((u) => u.command)}
+              canUndo={undoStack.length > 0}
+              onApplyProposal={(draft, expectedRevision) => {
+                if (expectedRevision !== undefined && expectedRevision !== revision) {
+                  flashNotice('工程已变更，旧草案未应用');
+                  return;
+                }
+                dispatchCommand(draft, expectedRevision);
+                flashNotice(`已应用：${draft.reason}`);
+              }}
+              onUndo={handleUndo}
+              onClose={() => setCoCreatorOpen(false)}
             />
           )}
-          {activeTab === 'validator' && (
-            <ValidatorPanel report={validationReport} onLocateIssue={handleLocateIssue} />
-          )}
-          {activeTab === 'byok' && (
-            <ByokDiagnosticsPanel llmConfig={llmConfig} onSaveLLMConfig={handleSaveLLM} />
-          )}
-          {activeTab === 'export' && (
-            <ExportReleasePanel
-              world={world}
-              skin={skin}
-              publishConfig={publishConfig}
-              validationReport={validationReport}
-              onUpdatePublishConfig={setPublishConfig}
-              onOpenValidator={() => setActiveTab('validator')}
-            />
-          )}
-        </main>
+        </div>
       </div>
     </div>
   );
